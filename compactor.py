@@ -97,16 +97,20 @@ class SessionCompactor:
 
         self._turns: list[tuple[str, str]] = []
         self._last_activity_ts: Optional[float] = None
+        # Id of the agent session the recorded turns were exchanged in ("" = none of them were).
+        self.owner = ""
 
     @property
     def has_turns(self) -> bool:
         return bool(self._turns)
 
-    def record_turn(self, user_text: str, assistant_text: str) -> None:
+    def record_turn(self, user_text: str, assistant_text: str, owner: str = "") -> None:
         u = (user_text or "").strip()[:1000]
         a = (assistant_text or "").strip()[:1500]
         if not u and not a:
             return
+        if owner:
+            self.owner = owner
         self._turns.append((u, a))
         if len(self._turns) > self.max_turns:
             self._turns = self._turns[-self.max_turns :]
@@ -133,6 +137,7 @@ class SessionCompactor:
         }
 
     def reset(self) -> None:
+        self.owner = ""
         self._turns.clear()
         self._last_activity_ts = None
 
@@ -267,6 +272,7 @@ class SessionCompactor:
         return {
             "turns": [list(t) for t in self._turns],
             "last_activity_epoch": epoch,
+            "owner": self.owner,
         }
 
     def import_state(self, data: Any) -> None:
@@ -280,6 +286,7 @@ class SessionCompactor:
                 if isinstance(item, (list, tuple)) and len(item) == 2:
                     restored.append((str(item[0])[:1000], str(item[1])[:1500]))
         self._turns = restored[-self.max_turns :]
+        self.owner = str(data.get("owner") or "") if self._turns else ""
         epoch = data.get("last_activity_epoch")
         if isinstance(epoch, (int, float)) and self._turns:
             elapsed = max(0.0, time.time() - float(epoch))

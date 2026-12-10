@@ -94,7 +94,7 @@ _OPTION_LABELS = {
 def option_label(opt: dict[str, Any]) -> str:
     """Button text for one of agy's permission options (agy sends them in English)."""
     kind = str(opt.get("kind") or "")
-    return _OPTION_LABELS.get(kind) or str(opt.get("name") or kind or opt.get("optionId") or "")
+    return _OPTION_LABELS.get(kind) or str(opt.get("name") or kind or opt.get("optionId") or "選項")
 
 
 def build_card(verdict: ApprovalVerdict, facts: list[str], title: str) -> tuple[str, str]:
@@ -497,7 +497,7 @@ class Gateway:
                 self._needs_restart_handoff = True
             raw_topics = data.get("topics") or []
             if isinstance(raw_topics, list):
-                self._topics = [t for t in raw_topics if isinstance(t, dict) and t.get("sid")][:MAX_TOPICS]
+                self._topics = [t for t in map(self._clean_topic, raw_topics) if t][:MAX_TOPICS]
             logger.info("Restored gateway state (offset=%s, turns=%s)", self._tg_offset, self.compactor.has_turns)
         except Exception as exc:
             logger.debug("State load skipped: %s", exc)
@@ -510,7 +510,9 @@ class Gateway:
         return self._topics
 
     def _topic_entry(self) -> Optional[dict[str, Any]]:
-        sid = getattr(self.acp, "session_id", None)
+        # The session the recorded turns belong to, which after a restart or /compact is not
+        # necessarily the one agy is in now.
+        sid = getattr(self.compactor, "owner", "")
         if not sid or not self.compactor.has_turns:
             return None
         return {"sid": sid, "cwd": self.acp.cwd, "ts": time.time(), **self.compactor.topic_snapshot()}
@@ -522,9 +524,24 @@ class Gateway:
         topics[:] = [entry] + [t for t in topics if t.get("sid") != entry["sid"]]
         del topics[MAX_TOPICS:]
 
-    def _archive_topic(self) -> None:
-        """Call right before the current conversation is replaced by a new one."""
-        self._keep_topic(self._topic_entry())
+    @staticmethod
+    def _clean_topic(raw: Any) -> Optional[dict[str, Any]]:
+        """A kept topic read back from the state file, or None if it is not usable."""
+        if not isinstance(raw, dict) or not isinstance(raw.get("sid"), str) or not raw["sid"].strip():
+            return None
+        try:
+            ts = float(raw.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        turns = [
+            [str(t[0])[:1000], str(t[1])[:1500]]
+            for t in (raw.get("turns") if isinstance(raw.get("turns"), list) else [])
+            if isinstance(t, (list, tuple)) and len(t) == 2
+        ]
+        return {
+            "sid": raw["sid"].strip(), "cwd": str(raw.get("cwd") or ""), "ts": ts,
+            "title": str(raw.get("title") or "")[:80], "text": str(raw.get("text") or "")[:600], "turns": turns,
+        }
 
     def _find_topics(self, query: str) -> list[dict[str, Any]]:
         words = query.lower().split()
@@ -542,19 +559,20 @@ class Gateway:
         try:
             await self.acp.resume_session(str(entry["sid"]), cwd)
         except RuntimeError as exc:
-            # agy answered that it cannot bring this session back: drop it so it is not offered again.
-            # (A timeout is not a RuntimeError and leaves the topic in place.)
-            if "ACP error" in str(exc):
+            # agy says the session itself is gone: drop it so it is not offered again. Any other
+            # failure (timeout, unsupported method, internal error) leaves the topic in place.
+            if "Failed to read session" in str(exc):
                 topics[:] = [t for t in topics if t.get("sid") != entry["sid"]]
                 self._save_state()
                 raise RuntimeError(f"agy 已無法載回這個對話，已從保留清單移除（{exc}）") from exc
             raise
+        self._trusted_sigs.clear()  # first thing after the switch: trust never crosses sessions
         topics[:] = [t for t in topics if t.get("sid") != entry["sid"]]
         if current and current["sid"] != entry["sid"]:
             self._keep_topic(current)
         turns = entry.get("turns") or []
         self.compactor.reset()
-        self.compactor.import_state({"turns": turns, "last_activity_epoch": time.time()})
+        self.compactor.import_state({"turns": turns, "last_activity_epoch": time.time(), "owner": str(entry["sid"])})
         self._user_history = [str(t[0]) for t in turns if t and t[0] != "[前情提要]"][-MAX_USER_HISTORY:]
         self._pending_handoff = ""
         self._needs_restart_handoff = False
@@ -1064,8 +1082,9 @@ class Gateway:
                 await self.acp.cancel()
             dropped = self._clear_queue()
             try:
-                self._archive_topic()
+                leaving = self._topic_entry()
                 sid = await self.acp.new_session(self.acp.cwd)
+                self._keep_topic(leaving)  # only once the new session exists
                 self.compactor.reset()
                 self._user_history = []
                 self._pending_handoff = ""
@@ -1145,8 +1164,9 @@ class Gateway:
             notice_id = await self.tg.send_message(chat_id, "🗜️ 正在壓縮前情提要並開啟新對話...")
             try:
                 summary = await self.compactor.compact_summary()
-                self._archive_topic()
+                leaving = self._topic_entry()
                 sid = await self.acp.new_session(self.acp.cwd, keep_overrides=True)
+                self._keep_topic(leaving)  # only once the new session exists
                 self.compactor.reset()
                 self.compactor.seed_summary(summary)
                 self._pending_handoff = summary
@@ -1176,8 +1196,9 @@ class Gateway:
                 await self.acp.cancel()
             dropped = self._clear_queue()
             try:
-                self._archive_topic()
+                leaving = self._topic_entry()
                 sid = await self.acp.new_session(target)
+                self._keep_topic(leaving)  # only once the new session exists
                 self.compactor.reset()
                 self._user_history = []
                 self._pending_handoff = ""
@@ -1299,6 +1320,8 @@ class Gateway:
                     chat_id,
                     "🔄 偵測到 Gateway 重啟，正在判斷如何接續上次對話...",
                 )
+                # 重啟前的那個 agy session 還在，記進保留話題，之後可用 /topics 完整載回
+                self._keep_topic(self._topic_entry())
                 try:
                     action, summary = await self.compactor.decide_idle_action(text)
                     logger.info("Restart resume decision: %s", action)
@@ -1346,8 +1369,9 @@ class Gateway:
                         notice = f"♻️ 對話已閒置 {idle_min} 分鐘，判斷你在追問先前內容的細節，沿用原對話（不壓縮）。"
                     elif action == "fresh":
                         # 全新話題：開新對話、不帶摘要，模型回到預設
-                        self._archive_topic()
+                        leaving = self._topic_entry()
                         await self.acp.new_session(self.acp.cwd)
+                        self._keep_topic(leaving)  # only once the new session exists
                         self.compactor.reset()
                         self._user_history = []
                         self._pending_handoff = ""
@@ -1356,8 +1380,9 @@ class Gateway:
                             f"（模型：{self.acp.current_model or '預設'}）。"
                         )
                     else:
-                        self._archive_topic()
+                        leaving = self._topic_entry()
                         await self.acp.new_session(self.acp.cwd, keep_overrides=True)
+                        self._keep_topic(leaving)  # only once the new session exists
                         self.compactor.reset()
                         self.compactor.seed_summary(summary)
                         self._user_history = list(self._user_history[-2:])
@@ -1395,7 +1420,7 @@ class Gateway:
                 if not final_text:
                     final_text = f"（已完成，stopReason={stop_reason}）"
                 await self._send_final_text(chat_id, self._stream_msg_id, final_text)
-                self.compactor.record_turn(text, final_text)
+                self.compactor.record_turn(text, final_text, owner=getattr(self.acp, "session_id", None) or "")
                 self._push_user_history(text)
                 self._save_state()
                 await self._deliver_new_outbox_files(chat_id, outbox_before)
@@ -1709,7 +1734,9 @@ class Gateway:
             else:
                 await self.tg.answer_callback(cb_id, "此權限請求已過期")
         elif data.startswith("topic:"):
-            if self._turn_lock.locked():
+            waiting = getattr(self, "_busy", False) or bool(getattr(self, "_bursts", None))
+            queue = getattr(self, "_turn_queue", None)
+            if self._turn_lock.locked() or waiting or (queue is not None and not queue.empty()):
                 await self.tg.answer_callback(cb_id, "有任務執行中，請稍後再切")
                 return
             entry = next((t for t in self._topic_list() if str(t.get("sid", ""))[:40] == data[6:]), None)
@@ -1717,7 +1744,8 @@ class Gateway:
                 await self.tg.answer_callback(cb_id, "這個話題已不在清單裡")
                 return
             try:
-                await self._resume_topic(entry)
+                async with self._turn_lock:  # no turn may start while the session is being switched
+                    await self._resume_topic(entry)
                 await self.tg.answer_callback(cb_id, "已回到這個話題")
                 done = f"↩️ 已回到話題：{entry.get('title')}\nSession: {entry['sid']}\nCWD: {entry.get('cwd')}"
             except Exception as exc:

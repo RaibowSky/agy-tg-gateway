@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -431,23 +432,79 @@ def _command_text(ctx: ApprovalContext) -> str:
     if isinstance(cmd, (list, tuple)):
         cmd = " ".join(str(c) for c in cmd)
     if isinstance(cmd, str) and cmd.strip():
+        extra = _arg(args, "args", "arguments", "argv")  # program and arguments sent apart
+        if isinstance(extra, (list, tuple)):
+            cmd = " ".join([cmd, *(str(a) for a in extra)])
         return cmd
     if isinstance(ctx.raw_input, str):
         return ctx.raw_input
     return ""
 
 
-_INLINE_CODE_RE = re.compile(
-    r"(?<![\w.-])(?:py|python[\d.]*|pythonw|node|deno|bun|ruby|perl|php|powershell|pwsh|cmd|bash|sh|zsh)(?:\.exe)?[\"']?"
-    r"(?:\s+-\S+(?:\s+[A-Za-z]\w*)?)*?\s+(?:-c|-com[a-z]*|-e|--eval|/c)(?=\s|$)",
-    re.IGNORECASE,
+_INTERPRETERS = (
+    ("shell", re.compile(r"(?:ba|z|da|k|fi)?sh")),
+    ("python", re.compile(r"(?:py|pythonw?|pypy|ipython)[\d.]*")),
+    ("js", re.compile(r"node(?:js)?|deno|bun|tsx|ts-node")),
+    ("ps", re.compile(r"powershell|pwsh")),
+    ("cmd", re.compile(r"cmd")),
+    ("other", re.compile(r"ruby|perl|php|lua|rscript|osascript")),
 )
+# Letters that, in a short-option cluster, hand the interpreter its program (`-c`, `-lc`, `-pe`, `-r`).
+_INLINE_FLAG_LETTERS = {"shell": "c", "python": "c", "js": "ep", "other": "er"}
+_SCRIPT_ARG_RE = re.compile(r"[\\/]|\.[A-Za-z0-9]{1,5}$")
+_JS_SUBCOMMANDS = ("run", "test", "task", "install", "add", "x")
+
+
+def _interpreter_family(token: str) -> str:
+    name = re.split(r"[\\/]", token.strip("\"'"))[-1].lower()
+    name = re.sub(r"\.(exe|cmd|bat)$", "", name)
+    return next((family for family, rx in _INTERPRETERS if rx.fullmatch(name)), "")
+
+
+def _runs_inline_code(family: str, raw_args: list[str]) -> bool:
+    args = [a.strip("\"'") for a in raw_args]
+    args = [a for a in args if a]
+    if not args:
+        return False
+    if family == "cmd":
+        return True
+    if family == "ps":
+        # Everything except `-File x.ps1` is a command string (also the bare positional form).
+        return not any(re.fullmatch(r"-f(i(le?)?)?", a.lower()) for a in args)
+    for arg in args:
+        low = arg.lower()
+        if low.startswith("--"):
+            if low.startswith(("--eval", "--print", "--command", "--exec")):
+                return True
+        elif low.startswith("-"):
+            cluster = re.match(r"-[a-z]+", low)
+            if low == "-" or (cluster and any(ch in cluster.group(0) for ch in _INLINE_FLAG_LETTERS[family])):
+                return True
+        elif low.startswith("<"):
+            return True  # program from a here-string or redirected stdin
+    first = next((a for a in args if not a.startswith("-")), None)
+    if first is None or (family == "python" and "-m" in args):
+        return False
+    if family == "js" and first.lower() in _JS_SUBCOMMANDS:
+        return False
+    # Not a file name (an option's value, `eval`, a quoted command...): assume it is code.
+    return not _SCRIPT_ARG_RE.search(first)
 
 
 def has_inline_code(ctx: ApprovalContext) -> bool:
-    """True when an interpreter is handed its program on the command line (`python -c`, `node -e`,
-    `powershell -Command`, `cmd /c`). Such code is in no file, so the script review never reads it."""
-    return bool(_INLINE_CODE_RE.search(_command_text(ctx) or ctx.title or ""))
+    """True when an interpreter is handed its program on the command line rather than in a file
+    (`python -c`, `bash -lc`, `node -e`, `powershell "..."`, `cmd /c`). The script review never
+    reads such code. Errs towards True: a wrong True only means the user is asked."""
+    text = _command_text(ctx) or ctx.title or ""
+    try:
+        tokens = shlex.split(text, posix=False)
+    except ValueError:
+        tokens = text.split()
+    for i, token in enumerate(tokens):
+        family = _interpreter_family(token)
+        if family and _runs_inline_code(family, tokens[i + 1:]):
+            return True
+    return False
 
 
 def is_trustable_direction(ctx: ApprovalContext) -> bool:
@@ -655,7 +712,7 @@ def _serialize_compact(obj: Any, limit: int) -> str:
     return text
 
 
-def build_raw_brief(ctx: ApprovalContext, limit: int = 220) -> str:
+def build_raw_brief(ctx: ApprovalContext, limit: int = 1500) -> str:
     """Build a compact single-line description of the raw tool action."""
     title = (ctx.title or "未知工具").strip()
     details: list[str] = []
@@ -695,7 +752,8 @@ def build_raw_brief(ctx: ApprovalContext, limit: int = 220) -> str:
         brief = title
 
     if len(brief) > limit:
-        return brief[: limit - 3] + "..."
+        # The user decides from this text: never cut it without saying so.
+        return f"{brief[:limit]}…（後面還有 {len(brief) - limit} 字未顯示）"
     return brief
 
 

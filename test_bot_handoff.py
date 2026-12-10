@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import sys
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "1:test")
@@ -50,13 +51,17 @@ class FakeACP:
         self.current_model = ""
 
     async def new_session(self, cwd=None, keep_overrides=False):
+        if getattr(self, "down", False):
+            raise RuntimeError("agy is down")
         self.new_sessions += 1
         self.session_id = f"sid-{self.new_sessions}"
         return self.session_id
 
     async def resume_session(self, session_id, cwd=None):
         if session_id in getattr(self, "gone", ()):
-            raise RuntimeError("ACP error -32002: session not found")
+            raise RuntimeError(f"ACP error -32603: Failed to read session {session_id}; retry, or load it with session/load")
+        if getattr(self, "broken", False):
+            raise RuntimeError("ACP error -32601: Method not found")
         self.resumed.append(session_id)
         self.session_id = session_id
         return session_id
@@ -95,6 +100,8 @@ def make_gateway(compactor: SessionCompactor) -> Gateway:
     gw._tg_offset = 0
     gw._user_history = []
     gw.allowed_users = {1}
+    gw._bursts, gw._burst_tasks, gw._busy = {}, {}, False
+    gw._turn_queue = asyncio.Queue()
     gw._stream_msg_id = None
     gw._stream_buf = []
     gw._tool_status = ""
@@ -132,7 +139,7 @@ async def test_kept_topics() -> None:
     """A replaced conversation is kept, can be found by keyword, and is resumed as the same agy session."""
     comp = Decider("fresh")
     gw = make_gateway(comp)
-    comp.record_turn("幫我分析 sales.csv 的地區營收", "北區最高。")
+    comp.record_turn("幫我分析 sales.csv 的地區營收", "北區最高。", owner="sid-0")
     make_idle(comp)
     await gw._handle_user_prompt(1, "台北明天會下雨嗎")  # judged a new topic -> old one is kept
     assert [t["sid"] for t in gw._topic_list()] == ["sid-0"] and gw.acp.session_id == "sid-1"
@@ -159,12 +166,42 @@ async def test_kept_topics() -> None:
     assert comp.topics_seen == ["台北明天會下雨嗎"], comp.topics_seen
     assert gw.acp.resumed == ["sid-0", "sid-1"] and gw.acp.prompts[-1] == "剛剛問的天氣，那後天呢"
     assert [t["sid"] for t in gw._topic_list()] == ["sid-0"]
+    # Any other agy error (here: method not supported) leaves the topic in the list.
+    gw.acp.broken = True
+    make_idle(comp)
+    await gw._handle_user_prompt(1, "回到營收那個")
+    assert [t["sid"] for t in gw._topic_list()] == ["sid-0"] and gw.acp.session_id == "sid-1"
+    gw.acp.broken = False
+
     # A session agy can no longer bring back is dropped from the list and the current one is kept.
     gw.acp.gone = {"sid-0"}
     make_idle(comp)
     await gw._handle_user_prompt(1, "回到營收那個")
     assert gw.acp.session_id == "sid-1" and gw._topic_list() == [], gw._topic_list()
     assert gw.acp.prompts[-1] == "回到營收那個" and any("沿用原本對話" in s for s in gw.tg.sent[-3:]), gw.tg.sent[-3:]
+
+    # The conversation is only kept once its replacement exists.
+    comp.record_turn("目前這個對話", "好。", owner="sid-1")
+    gw.acp.down = True
+    await gw._handle_command(1, "/new")
+    assert gw._topic_list() == [] and gw.acp.session_id == "sid-1", gw._topic_list()
+    gw.acp.down = False
+
+    # Turns restored after a restart belong to the session they were exchanged in, not to the
+    # fresh one agy starts with; turns with no known session are never kept.
+    comp.reset()
+    comp.import_state({"turns": [["重啟前的問題", "答"]], "last_activity_epoch": time.time(), "owner": "sid-before"})
+    gw.acp.session_id = "sid-after-restart"
+    await gw._handle_command(1, "/new")
+    assert [t["sid"] for t in gw._topic_list()] == ["sid-before"], gw._topic_list()
+    comp.seed_summary("只有摘要，沒有任何一輪發生在目前的 session")
+    await gw._handle_command(1, "/new")
+    assert [t["sid"] for t in gw._topic_list()] == ["sid-before"]
+
+    # Entries read back from a damaged state file are normalised or dropped.
+    clean = Gateway._clean_topic({"sid": "s", "ts": "abc", "turns": [5, ["q", "a"]], "title": 7})
+    assert clean["ts"] == 0.0 and clean["turns"] == [["q", "a"]] and clean["title"] == "7"
+    assert Gateway._clean_topic({"sid": ""}) is None and Gateway._clean_topic("x") is None
     print("PASS: test_kept_topics")
 
 

@@ -407,10 +407,19 @@ def test_state_and_audit_limits() -> None:
         return has_inline_code(C(user_prompt="p", cwd=CWD, title=command, kind="execute", raw_input={"CommandLine": command}))
 
     for command in ('python -c "x"', 'py -3 -c "x"', 'node -e "x"', 'node --eval "x"', 'pwsh -NoProfile -Command "x"', 'cmd /c dir', 'bash -c "x"',
-                    '/usr/bin/python3 -c "x"', 'powershell -ExecutionPolicy Bypass -c "x"'):
+                    '/usr/bin/python3 -c "x"', 'powershell -ExecutionPolicy Bypass -c "x"',
+                    'bash -lc "rm x"', 'sh -ec "x"', 'python -Bc "x"', 'python -c"import os"', 'python "-c" "x"',
+                    'cmd /k del x', 'cmd /s /c "del x"', 'powershell "Remove-Item x"', 'pwsh -wd C:\\x -c "x"',
+                    'php -r "x"', 'node -p "1"', 'node -pe "1"', 'node --eval="x"', 'node -r ./a.js -e "x"', 'deno eval "x"',
+                    'python -W ignore::DeprecationWarning -c "x"', 'python -X importtime=1 -c "x"', 'python <<< "x"',
+                    'ipython -c "x"', 'pypy3 -c "x"', 'Rscript -e "x"', 'lua -e "x"', 'fish -c "x"', 'uv run python -c "x"'):
         assert inline(command), command
-    for command in ('python build.py', 'node run.js --check', 'pytest -c pytest.ini', 'git commit -m x'):
+    for command in ('python build.py', 'node run.js --check', 'pytest -c pytest.ini', 'git commit -m x', 'py -3 build.py --fast',
+                    'python -m pytest -q', 'python -u tools/sync.py', 'bash ./deploy.sh', 'pwsh -NoProfile -File build.ps1',
+                    'node --inspect run.js', 'deno run main.ts', 'python', 'C:\\Python\\python.exe build.py'):
         assert not inline(command), command
+    apart = C(user_prompt="p", cwd=CWD, title="python", kind="execute", raw_input={"command": "python", "args": ["-c", "import os"]})
+    assert has_inline_code(apart), "program and arguments sent apart"
     print("PASS: test_state_and_audit_limits")
 
 
@@ -445,6 +454,16 @@ def test_card_layout() -> None:
     _, plain = build_card(V(action="ask", stage="fallback", reason="自動審批服務暫時無回應，為安全起見請手動確認。",
                             raw_brief="x", explained=False), [], "x")
     assert "暫時無回應" in plain
+
+    # A long command is shown in full; past the limit the card says how much is missing.
+    tail = "--delete-everything-under C:/Users"
+    long_cmd = "python tools/sync.py " + "--include src " * 30 + tail
+    brief = build_raw_brief(ApprovalContext(user_prompt="p", cwd=CWD, title=long_cmd, kind="execute", raw_input={"CommandLine": long_cmd}))
+    assert brief.endswith(tail), brief[-80:]
+    huge = "python x.py " + "a" * 3000
+    brief = build_raw_brief(ApprovalContext(user_prompt="p", cwd=CWD, title=huge, kind="execute", raw_input={"CommandLine": huge}))
+    assert "未顯示" in brief and len(brief) < 1600, brief[-40:]
+    assert option_label({}) == "選項"
 
     # agy titles a command with the command: it is shown once.
     same = ApprovalContext(user_prompt="p", cwd=CWD, title="python  build.py", kind="execute", raw_input={"CommandLine": "python build.py"})

@@ -82,6 +82,11 @@ class ACPClient:
     def agent_info(self) -> dict[str, Any]:
         return self._agent_info
 
+    @property
+    def can_resume(self) -> bool:
+        caps = (self._agent_info.get("agentCapabilities") or {}) if isinstance(self._agent_info, dict) else {}
+        return "resume" in (caps.get("sessionCapabilities") or caps.get("session_capabilities") or {})
+
     def _resolve_command(self) -> list[str]:
         """Resolve `agy` executable cleanly on Windows, macOS, and Linux."""
         cmd = self.agy_cmd.strip()
@@ -234,6 +239,8 @@ class ACPClient:
         target_cwd = os.path.abspath(cwd) if cwd else self.cwd
         if not self.is_running or not self._initialized:
             await self.start()
+        if not self.can_resume:
+            raise RuntimeError("這個版本的 agy 不支援載回舊對話（session/resume）")
         res = await self.request(
             "session/resume",
             {"sessionId": session_id, "cwd": target_cwd, "mcpServers": []},
