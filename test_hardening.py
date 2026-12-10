@@ -315,12 +315,12 @@ async def test_trust_valve_suppresses_soft_asks_only() -> None:
         token = next(iter(gw._pending_perms))
         data = f"{'ptrust' if press == 'trust' else 'perm'}:{token}:once"
         await gw._handle_callback({"id": "c", "from": {"id": 1}, "data": data,
-                                   "message": {"chat": {"id": 7}, "message_id": 1}})
+                                   "message": {"chat": {"id": 7, "type": "private"}, "message_id": 1}})
         return await task
 
-    # Soft ask (decision_high_risk): pressing the trust button then auto-approves the same direction
+    # Ordinary ask (llm_review): pressing the trust button then auto-approves the same direction
     with tempfile.TemporaryDirectory() as tmp:
-        gw = make_gateway(tmp, approver=FakeStageApprover("decision_high_risk"))
+        gw = make_gateway(tmp, approver=FakeStageApprover("llm_review"))
         gw._active_chat_id = 7
         r1 = await answer(gw, 'py -c "step 1"', press="trust")
         assert r1 == {"outcome": "selected", "optionId": "once"}
@@ -333,6 +333,24 @@ async def test_trust_valve_suppresses_soft_asks_only() -> None:
         r3 = await answer(gw, "node run.js")
         assert r3 == {"outcome": "selected", "optionId": "once"}
         assert len(gw.tg.sent) > before, "Untrusted direction must still ask"
+        # A chained line is asked even though its first program is trusted, and offers no trust button
+        gw.approver = FakeStageApprover("llm_review")
+        for chained in ('py a.py && node x.js', 'py a.py; whoami', 'py a.py | more', 'py -c "$(whoami)"'):
+            before = len(gw.tg.sent)
+            await answer(gw, chained)
+            assert len(gw.tg.sent) > before, f"chained command must ask: {chained}"
+            assert "ptrust:" not in str(gw.tg.sent[-1]), gw.tg.sent[-1]
+        # Messages and button presses from a group chat are ignored
+        before = len(gw.tg.sent)
+        await gw._handle_update({"update_id": 900, "message": {"message_id": 900, "from": {"id": 1},
+                                 "chat": {"id": -100, "type": "supergroup"}, "text": "/status"}})
+        assert len(gw.tg.sent) == before, "must not answer in a group"
+        # The same trusted direction, but flagged high risk by the scoring model: asked again
+        gw.approver = FakeStageApprover("decision_high_risk")
+        before = len(gw.tg.sent)
+        r4 = await answer(gw, 'py -c "flagged code"')
+        assert r4 == {"outcome": "selected", "optionId": "once"}
+        assert len(gw.tg.sent) > before, "A high-risk flag must ask even for a trusted direction"
 
     # Hard-rule block for the SAME executable must still ask even when the exe is trusted
     with tempfile.TemporaryDirectory() as tmp:
@@ -440,7 +458,7 @@ async def test_stop_button_and_new_clears_queue() -> None:
             gw._turn_queue.put_nowait((7, [{"text": "排隊任務 1"}]))
             gw._turn_queue.put_nowait((7, [{"text": "排隊任務 2"}]))
             await gw._handle_callback(
-                {"id": "cb1", "from": {"id": 1}, "data": "stop_turn", "message": {"chat": {"id": 7}, "message_id": 99}}
+                {"id": "cb1", "from": {"id": 1}, "data": "stop_turn", "message": {"chat": {"id": 7, "type": "private"}, "message_id": 99}}
             )
             assert gw.acp.cancelled == 1
             assert gw._turn_queue.empty()
@@ -458,6 +476,21 @@ async def test_stop_button_and_new_clears_queue() -> None:
             await gw._handle_command(7, f"/cwd {tmp}")
             assert gw._turn_queue.empty()
             assert gw._user_history == []
+
+            # /cwd stays inside the allowed folders: a subfolder is fine, the parent or a sibling is not
+            sub = os.path.join(tmp, "project")
+            os.makedirs(sub)
+            await gw._handle_command(7, f"/cwd {sub}")
+            assert "已切換目錄" in str(gw.tg.sent[-1]), gw.tg.sent[-1]
+            for outside in (os.path.dirname(tmp), os.path.join(tmp, "project", "..", "..")):
+                await gw._handle_command(7, f"/cwd {outside}")
+                assert "不在允許範圍" in str(gw.tg.sent[-1]), gw.tg.sent[-1]
+            with tempfile.TemporaryDirectory() as extra:
+                await gw._handle_command(7, f"/cwd {extra}")
+                assert "不在允許範圍" in str(gw.tg.sent[-1])
+                gw.allowed_cwds = [tmp, extra]
+                await gw._handle_command(7, f"/cwd {extra}")
+                assert "已切換目錄" in str(gw.tg.sent[-1]), gw.tg.sent[-1]
         finally:
             await gw.approver.close()
     print("PASS: test_stop_button_and_new_clears_queue")

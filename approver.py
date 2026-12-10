@@ -73,9 +73,20 @@ _SENSITIVE_PATH_TOKENS = (
     ".gnupg",
     "id_rsa",
     "id_ed25519",
+    "id_ecdsa",
     "credentials.json",
     "token.json",
+    ".git/config",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".kube/",
+    ".docker/config.json",
 )
+# Key and certificate files, matched as a file name ending (so `event.keys` or `a.keyboard` do not hit).
+# Checked on paths and commands only, not inside script text, where `obj.key` is ordinary code.
+_SENSITIVE_FILE_RE = re.compile(r"[\w-]\.(pem|key|p12|pfx|kdbx)(?![\w.])", re.IGNORECASE)
 
 _DANGEROUS_CMD_TOKENS = (
     "rm -rf",
@@ -96,6 +107,21 @@ _DANGEROUS_CMD_TOKENS = (
 _NETWORK_CMD_RE = re.compile(
     r"(?<![\w./-])(curl|wget|iwr|irm|bitsadmin|certutil|scp|sftp|ftp|ncat|nc)(?:\.exe)?(?=\s|$)", re.IGNORECASE
 )
+
+# Ways around the keyword rules above: running a string as code, an encoded PowerShell command,
+# and recursive deletes written with aliases or with the flag away from the command.
+_EVAL_CMD_RE = re.compile(r"(?<![\w./-])(iex|invoke-expression)(?=[\s(]|$)", re.IGNORECASE)
+_ENCODED_PS_RE = re.compile(
+    r"(?<![\w-])(?:powershell|pwsh)(?:\.exe)?\b[^|;&\r\n]*?\s-(?:e|ec|en|enc|enco\w*)\s", re.IGNORECASE
+)
+_RECURSIVE_DELETE_RE = re.compile(
+    r"(?<![\w./-])(?:rm|ri|del|erase|rmdir|rd|remove-item)(?:\.exe)?\s[^|;&\r\n]*?"
+    r"(?:\s-(?:r|rf|fr|recurse)\b|\s/s\b)|(?<![\w./-])(?:rm|ri|del|erase|rmdir|rd|remove-item)\s+(?:-(?:r|rf|fr|recurse)\b|/s\b)",
+    re.IGNORECASE,
+)
+# Several commands in one line: the first program name says nothing about the rest.
+_COMPOUND_CMD_RE = re.compile(r"[;|&`\r\n]|\$\(")
+_MISSING_SCRIPT = "檔案不存在或不是一般檔案"
 
 DEFAULT_TRUSTED_READ_DOMAINS = ("github.com", "raw.githubusercontent.com", "gist.github.com")
 _AGENT_HOME_READABLE = ("mcp", "skills", "brain")
@@ -408,6 +434,17 @@ def _command_text(ctx: ApprovalContext) -> str:
     return ""
 
 
+def is_trustable_direction(ctx: ApprovalContext) -> bool:
+    """False for a line that chains or nests commands (`a && b`, `a | b`, `$(...)`).
+
+    Its signature is only the first program, so a trusted `exec:git` must not carry
+    `git status && python -c ...` through. MCP tool calls are always a single action.
+    """
+    if (ctx.title or "").strip().startswith("MCP Tool "):
+        return True
+    return not _COMPOUND_CMD_RE.search(_command_text(ctx) or ctx.title or "")
+
+
 def action_signature(ctx: ApprovalContext) -> str:
     """A coarse 'direction' key for the user's trust-this-kind valve.
 
@@ -497,7 +534,7 @@ def collect_scripts(ctx: ApprovalContext) -> list[ScriptRef]:
                 if _contains_sensitive_path(full):
                     ref.error = "位於敏感路徑，未讀取"
                 elif not os.path.isfile(full):
-                    ref.error = "檔案不存在或不是一般檔案"
+                    ref.error = _MISSING_SCRIPT
                 else:
                     st = os.stat(full)
                     ref.size = st.st_size
@@ -545,7 +582,7 @@ def script_can_reach_out(text: str) -> bool:
 
 
 def _script_sensitive_hit(text: str) -> Optional[str]:
-    lowered = text.lower()
+    lowered = text.lower().replace("\\", "/")
     for token in _SENSITIVE_PATH_TOKENS:
         if token == ".env":
             if _SCRIPT_ENV_FILE_RE.search(text):  # `process.env` / `os.environ` are not the .env file
@@ -799,7 +836,7 @@ def _parse_json_lenient(text: str) -> Optional[dict[str, Any]]:
 
 
 def _contains_sensitive_path(text: str) -> Optional[str]:
-    lowered = text.lower()
+    lowered = text.lower().replace("\\", "/")
     for token in _SENSITIVE_PATH_TOKENS:
         if token not in lowered:
             continue
@@ -809,6 +846,9 @@ def _contains_sensitive_path(text: str) -> Optional[str]:
             if ".env" not in cleaned:
                 continue
         return token
+    key_file = _SENSITIVE_FILE_RE.search(text)
+    if key_file:
+        return "." + key_file.group(1).lower()
     return None
 
 
@@ -952,6 +992,13 @@ class PermissionApprover:
             net = _NETWORK_CMD_RE.search(text)
             if net:
                 return "block", f"指令包含高風險或網路傳輸關鍵字（{net.group(1).lower()}），強制改由人工確認。"
+            ev = _EVAL_CMD_RE.search(text)
+            if ev:
+                return "block", f"指令會把字串當成程式執行（{ev.group(1).lower()}），強制改由人工確認。"
+            if _ENCODED_PS_RE.search(text):
+                return "block", "指令使用編碼過的 PowerShell 內容（-EncodedCommand），看不出實際要做什麼，強制改由人工確認。"
+            if _RECURSIVE_DELETE_RE.search(text):
+                return "block", "指令會遞迴刪除資料夾內容，強制改由人工確認。"
 
         # 3. Force Ask: mutating operations outside workspace CWD
         kind_lower = (ctx.kind or "").strip().lower()
@@ -971,8 +1018,10 @@ class PermissionApprover:
             name = os.path.basename(ref.path)
             if ref.truncated:
                 return "block", f"要執行的腳本（{name}）太長，審查只看得到開頭，強制改由人工確認。"
+            if ref.error == _MISSING_SCRIPT:
+                continue  # often an output file name; the reviewer is told the content is unavailable
             if ref.error:
-                continue  # the reviewer is told the content is unavailable and decides
+                return "block", f"要執行的腳本（{name}）無法審查：{ref.error}，強制改由人工確認。"
             hit = _script_sensitive_hit(ref.text)
             if hit:
                 return "block", f"要執行的腳本（{name}）內容提到敏感檔案或設定（{hit}），強制改由人工確認。"

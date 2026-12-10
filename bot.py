@@ -30,6 +30,7 @@ from approver import (
     PermissionApprover,
     _contains_sensitive_path,
     action_signature,
+    is_trustable_direction,
     append_audit_record,
     build_facts,
 )
@@ -63,6 +64,9 @@ DEFAULT_BREAKER_THRESHOLD = 2
 _TRUTHY = ("1", "true", "yes", "on")
 # 可以被「之後同類不再問」閥門放行的詢問：模型的軟性詢問，以及自動審核關閉時的一般詢問
 _SOFT_ASK_STAGES = ("decision_high_risk", "llm_review", "manual")
+# Stages a trusted direction is allowed to answer by itself. A call the scoring model flagged as
+# high risk is not one of them: trusting `exec:python` does not cover a flagged python command.
+_TRUST_AUTO_STAGES = ("llm_review", "manual")
 STOP_TURN_MARKUP: dict[str, Any] = {"inline_keyboard": [[{"text": "🛑 停止", "callback_data": "stop_turn"}]]}
 
 
@@ -303,6 +307,11 @@ class Gateway:
         self.default_cwd = os.path.abspath(
             os.path.expanduser(os.environ.get("DEFAULT_CWD", os.getcwd()))
         )
+        # /cwd 只能切到這些資料夾（含子資料夾）；沒設定就只有 DEFAULT_CWD
+        self.allowed_cwds = [
+            os.path.abspath(os.path.expanduser(p.strip()))
+            for p in os.environ.get("ALLOWED_CWDS", "").split(";") if p.strip()
+        ] or [self.default_cwd]
         self.auto_approve_ro = (
             os.environ.get("AUTO_APPROVE_READ_ONLY", "false").strip().lower() == "true"
         )
@@ -487,6 +496,9 @@ class Gateway:
         user = msg.get("from") or {}
         user_id = user.get("id")
         chat_id = (msg.get("chat") or {}).get("id")
+        # 只在私聊運作：被加進群組或頻道時不回應，避免把電腦上的內容貼到多人看得到的地方
+        if (msg.get("chat") or {}).get("type") != "private":
+            return
         text = (msg.get("text") or msg.get("caption") or "").strip()
         has_image = self._image_file_id(msg) is not None
         has_file = self._file_attachment(msg) is not None
@@ -621,6 +633,18 @@ class Gateway:
         with open(dest_real, "wb") as fh:
             fh.write(data)
         return f"{INBOX_DIR_NAME}/{safe_name}"
+
+    def _cwd_allowed(self, target: str) -> bool:
+        """True when `target` is one of the allowed working folders or sits inside one."""
+        real = os.path.normcase(os.path.realpath(target))
+        for base in getattr(self, "allowed_cwds", None) or [self.default_cwd]:
+            base_real = os.path.normcase(os.path.realpath(base))
+            try:
+                if os.path.commonpath([base_real, real]) == base_real:
+                    return True
+            except ValueError:
+                continue
+        return False
 
     def _validate_outgoing_file(self, raw_path: str) -> tuple[Optional[str], str]:
         req = (raw_path or "").strip().strip("\"'")
@@ -973,6 +997,11 @@ class Gateway:
             if not os.path.isdir(target):
                 await self.tg.send_message(chat_id, f"❌ 找不到資料夾：{target}")
                 return
+            if not self._cwd_allowed(target):
+                await self.tg.send_message(
+                    chat_id, "❌ 這個資料夾不在允許範圍內。要開放請在 .env 的 ALLOWED_CWDS 加上它（或它的上層資料夾）後重啟。"
+                )
+                return
             if self._turn_lock.locked():
                 await self.acp.cancel()
             dropped = self._clear_queue()
@@ -1322,10 +1351,11 @@ class Gateway:
                 await self._flush_stream(force=False)
                 return {"outcome": "selected", "optionId": opt_id}
 
-        # 使用者的「之後同類不再問」閥門：只放行軟性詢問（L1/L2，或自動審核關閉時的一般詢問），
-        # 硬規則攔截（敏感檔案、網路關鍵字）與熔斷一律照問，不受閥門影響。
+        # 使用者的「之後同類不再問」閥門：只放行一般詢問（複審沒把握，或自動審核關閉時的詢問）。
+        # 硬規則攔截、評分模型判定高風險、熔斷一律照問，不受閥門影響。
         sig = action_signature(ctx)
-        if verdict.stage in _SOFT_ASK_STAGES and sig in self._trusted_sigs:
+        trustable = is_trustable_direction(ctx)  # 串接多個指令的一行不適用信任
+        if trustable and verdict.stage in _TRUST_AUTO_STAGES and sig in self._trusted_sigs:
             opt_id = _pick_allow_once_option(options)
             if opt_id:
                 logger.info("Auto-approved (trusted-sig %s): %s", sig, title)
@@ -1361,7 +1391,7 @@ class Gateway:
             label = str(opt.get("name") or opt.get("kind") or opt_id)
             buttons.append([{"text": label, "callback_data": f"perm:{token}:{opt_id}"}])
         # 閥門按鈕：只在「軟性詢問」時出現；硬規則攔截不提供一鍵信任
-        if allow_opt_id and verdict.stage in _SOFT_ASK_STAGES:
+        if allow_opt_id and trustable and verdict.stage in _SOFT_ASK_STAGES:
             buttons.append(
                 [{"text": f"✅ 允許，之後同類不再問（{sig}）", "callback_data": f"ptrust:{token}:{allow_opt_id}"}]
             )
@@ -1478,7 +1508,7 @@ class Gateway:
         chat_id = (msg.get("chat") or {}).get("id")
         msg_id = msg.get("message_id")
 
-        if user_id not in self.allowed_users:
+        if user_id not in self.allowed_users or (msg.get("chat") or {}).get("type") != "private":
             await self.tg.answer_callback(cb_id, "無權限")
             return
 

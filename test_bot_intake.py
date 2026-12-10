@@ -87,7 +87,7 @@ _next_id = 0
 def upd(**fields) -> dict:
     global _next_id
     _next_id += 1
-    return {"update_id": _next_id, "message": {"message_id": _next_id, "from": {"id": 1}, "chat": {"id": 7}, **fields}}
+    return {"update_id": _next_id, "message": {"message_id": _next_id, "from": {"id": 1}, "chat": {"id": 7, "type": "private"}, **fields}}
 
 
 FWD = {"type": "channel", "chat": {"title": "某科技頻道", "username": "techch"}, "message_id": 42}

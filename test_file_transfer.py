@@ -95,7 +95,7 @@ _upd_id = 1000
 def upd(**fields) -> dict:
     global _upd_id
     _upd_id += 1
-    return {"update_id": _upd_id, "message": {"message_id": _upd_id, "from": {"id": 1}, "chat": {"id": 7}, **fields}}
+    return {"update_id": _upd_id, "message": {"message_id": _upd_id, "from": {"id": 1}, "chat": {"id": 7, "type": "private"}, **fields}}
 
 
 async def test_receive_documents_and_media() -> None:

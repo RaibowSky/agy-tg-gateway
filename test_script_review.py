@@ -113,6 +113,13 @@ def test_limits_and_unreadable() -> None:
         refs = collect_scripts(ctx_for(f"python {many}", tmp))
         assert len(refs) == ap.MAX_SCRIPTS + 1 and refs[-1].error and not refs[-1].text
 
+        # A script that exists but cannot be reviewed is asked; a missing file name is left to the reviewer.
+        rule = offline_approver()._check_hard_rules
+        assert rule(ctx_for(f"node {huge}", tmp))[0] == "block"
+        assert rule(ctx_for(f"node {binary}", tmp))[0] == "block"
+        assert rule(ctx_for(f"python {many}", tmp))[0] == "block"
+        assert rule(ctx_for("node nope.mjs", tmp))[0] == "neutral"
+
         # The reviewer is told plainly when it cannot see the content.
         text = format_clean_input(ctx_for("node nope.mjs", tmp))
         assert "content unavailable" in text and "<<<SCRIPT" not in text
