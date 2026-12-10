@@ -210,8 +210,11 @@ async def test_idle_branches_without_pending() -> None:
         comp = Decider(action)
         gw = make_gateway(comp)
         comp.record_turn("幫我看這篇", "這篇在講 Telegram Serverless。")
+        gw._trusted_sigs = {"exec:python"}
         make_idle(comp)
         await gw._handle_user_prompt(1, "新訊息")
+        # Trust is dropped only when the task changes: a new topic, not a compaction or a follow-up
+        assert gw._trusted_sigs == (set() if action == "fresh" else {"exec:python"}), (action, gw._trusted_sigs)
         assert comp.consulted == 1 and gw.acp.new_sessions == want_new, (action, gw.acp.new_sessions)
         assert ("重新壓縮的摘要" in gw.acp.prompts[0]) == want_handoff, (action, gw.acp.prompts[0])
         assert "新訊息" in gw.acp.prompts[0]

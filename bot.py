@@ -1375,6 +1375,7 @@ class Gateway:
                         self.compactor.reset()
                         self._user_history = []
                         self._pending_handoff = ""
+                        self._trusted_sigs.clear()  # 換了任務：上一個話題的信任不帶過來（壓縮交接則保留）
                         notice = (
                             f"🆕 對話已閒置 {idle_min} 分鐘，判斷是新話題，已開全新對話"
                             f"（模型：{self.acp.current_model or '預設'}）。"
