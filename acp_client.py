@@ -229,15 +229,17 @@ class ACPClient:
 
     async def resume_session(self, session_id: str, cwd: Optional[str] = None) -> str:
         """Go back to an earlier session that agy still keeps, with its full context."""
-        if cwd:
-            self.cwd = os.path.abspath(cwd)
+        # Nothing on this client changes until agy has accepted the resume: if it fails,
+        # the current session and its cwd stay as they were.
+        target_cwd = os.path.abspath(cwd) if cwd else self.cwd
         if not self.is_running or not self._initialized:
             await self.start()
         res = await self.request(
             "session/resume",
-            {"sessionId": session_id, "cwd": self.cwd, "mcpServers": []},
+            {"sessionId": session_id, "cwd": target_cwd, "mcpServers": []},
             timeout=30.0,
         )
+        self.cwd = target_cwd
         self._session_id = session_id
         self.session_model = ""
         self.session_thought_level = ""

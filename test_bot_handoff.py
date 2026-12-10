@@ -55,6 +55,8 @@ class FakeACP:
         return self.session_id
 
     async def resume_session(self, session_id, cwd=None):
+        if session_id in getattr(self, "gone", ()):
+            raise RuntimeError("ACP error -32002: session not found")
         self.resumed.append(session_id)
         self.session_id = session_id
         return session_id
@@ -157,6 +159,12 @@ async def test_kept_topics() -> None:
     assert comp.topics_seen == ["台北明天會下雨嗎"], comp.topics_seen
     assert gw.acp.resumed == ["sid-0", "sid-1"] and gw.acp.prompts[-1] == "剛剛問的天氣，那後天呢"
     assert [t["sid"] for t in gw._topic_list()] == ["sid-0"]
+    # A session agy can no longer bring back is dropped from the list and the current one is kept.
+    gw.acp.gone = {"sid-0"}
+    make_idle(comp)
+    await gw._handle_user_prompt(1, "回到營收那個")
+    assert gw.acp.session_id == "sid-1" and gw._topic_list() == [], gw._topic_list()
+    assert gw.acp.prompts[-1] == "回到營收那個" and any("沿用原本對話" in s for s in gw.tg.sent[-3:]), gw.tg.sent[-3:]
     print("PASS: test_kept_topics")
 
 

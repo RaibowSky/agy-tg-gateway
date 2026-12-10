@@ -538,8 +538,17 @@ class Gateway:
         if not os.path.isdir(cwd) or not self._cwd_allowed(cwd):
             raise RuntimeError("這個話題的工作目錄已不存在或不在允許範圍內")
         current = self._topic_entry()
-        await self.acp.resume_session(str(entry["sid"]), cwd)
         topics = self._topic_list()
+        try:
+            await self.acp.resume_session(str(entry["sid"]), cwd)
+        except RuntimeError as exc:
+            # agy answered that it cannot bring this session back: drop it so it is not offered again.
+            # (A timeout is not a RuntimeError and leaves the topic in place.)
+            if "ACP error" in str(exc):
+                topics[:] = [t for t in topics if t.get("sid") != entry["sid"]]
+                self._save_state()
+                raise RuntimeError(f"agy 已無法載回這個對話，已從保留清單移除（{exc}）") from exc
+            raise
         topics[:] = [t for t in topics if t.get("sid") != entry["sid"]]
         if current and current["sid"] != entry["sid"]:
             self._keep_topic(current)
