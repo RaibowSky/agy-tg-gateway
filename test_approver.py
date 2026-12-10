@@ -387,7 +387,7 @@ def test_real_agy_request_shapes() -> None:
     from approver import build_raw_brief
     brief = build_raw_brief(ApprovalContext(user_prompt=prompt, cwd=CWD, title="echo hello", kind="execute",
                                             raw_input={"CommandLine": "echo hello", "WaitMsBeforeAsync": 5000}))
-    assert brief == "echo hello → echo hello", brief
+    assert brief == "echo hello", brief
     print("PASS: test_real_agy_request_shapes")
 
 

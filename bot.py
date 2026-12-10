@@ -29,7 +29,10 @@ from approver import (
     ApprovalContext,
     PermissionApprover,
     _contains_sensitive_path,
+    REVIEW_OFF_REASON,
+    ApprovalVerdict,
     action_signature,
+    has_inline_code,
     is_trustable_direction,
     append_audit_record,
     build_facts,
@@ -77,6 +80,74 @@ def parse_allowed_users(raw: str) -> set[int]:
         if part.isdigit():
             result.add(int(part))
     return result
+
+
+_OPTION_LABELS = {
+    "allow_once": "允許一次",
+    "allow_always": "一律允許",
+    "reject_once": "拒絕",
+    "reject_always": "一律拒絕",
+}
+
+
+def option_label(opt: dict[str, Any]) -> str:
+    """Button text for one of agy's permission options (agy sends them in English)."""
+    kind = str(opt.get("kind") or "")
+    return _OPTION_LABELS.get(kind) or str(opt.get("name") or kind or opt.get("optionId") or "")
+
+
+def build_card(verdict: ApprovalVerdict, facts: list[str], title: str) -> tuple[str, str]:
+    """The confirmation card as (HTML, plain text).
+
+    Top to bottom: what it does in one line, the warnings the program found, why it is asked,
+    then the command once. The facts come from the program, never from a model.
+    """
+    esc = lambda t: html.escape(t, quote=False)  # noqa: E731
+    command = verdict.raw_brief or title
+    hint = (verdict.hint or "").strip()
+    reason = (verdict.reason or "").strip()
+    if hint and reason.startswith(hint):
+        reason = reason[len(hint):].strip()
+    warnings = [f for f in facts if "⚠️" in f]
+    others = [f for f in facts if "⚠️" not in f]
+    scored = verdict.stage == "decision_high_risk"
+    alarming = bool(warnings) or verdict.stage in ("hard_rule_block", "decision_high_risk", "circuit_breaker")
+
+    rich: list[str] = []
+    plain: list[str] = []
+
+    def add(rich_line: str, plain_line: Optional[str] = None) -> None:
+        rich.append(rich_line)
+        plain.append(rich_line if plain_line is None else plain_line)
+
+    icon = "⚠️" if alarming else "🛡️"
+    if verdict.explained:
+        summary = verdict.summary or f"準備執行：{title}"
+        add(f"{icon} <b>{esc(summary)}</b>", f"{icon} {summary}")
+    else:
+        add(f"{icon} <b>要執行這個動作</b>（未經模型審核）", f"{icon} 要執行這個動作（未經模型審核）")
+        add("")
+        add(f"<code>{esc(command)}</code>", command)
+    add("")
+    for fact in warnings + others:
+        add(f"• {esc(fact)}", f"• {fact}")
+    notes: list[tuple[str, str]] = []
+    if hint and not scored:
+        notes.append((f"⛔ {esc(hint)}", f"⛔ {hint}"))
+    if reason and reason != REVIEW_OFF_REASON:
+        label = "為什麼問你：" if verdict.explained else ""
+        notes.append((f"{label}{esc(reason)}", f"{label}{reason}"))
+    if notes:
+        add("")
+        for rich_line, plain_line in notes:
+            add(rich_line, plain_line)
+    if verdict.explained:
+        add("")
+        add(f"<code>{esc(command)}</code>", command)
+    if hint and scored:
+        add("")
+        add(f"<i>{esc(hint)}</i>", hint)
+    return "\n".join(rich), "\n".join(plain)
 
 
 def _pick_allow_once_option(options: list[dict[str, Any]]) -> Optional[str]:
@@ -413,7 +484,7 @@ class Gateway:
                 return cwd
             self._tg_offset = max(0, int(data.get("tg_offset") or 0))
             saved_cwd = str(data.get("cwd") or "").strip()
-            if saved_cwd and os.path.isdir(saved_cwd):
+            if saved_cwd and os.path.isdir(saved_cwd) and self._cwd_allowed(saved_cwd):
                 cwd = os.path.abspath(saved_cwd)
             raw_hist = data.get("user_history") or []
             if isinstance(raw_hist, list):
@@ -1354,7 +1425,9 @@ class Gateway:
         # 使用者的「之後同類不再問」閥門：只放行一般詢問（複審沒把握，或自動審核關閉時的詢問）。
         # 硬規則攔截、評分模型判定高風險、熔斷一律照問，不受閥門影響。
         sig = action_signature(ctx)
-        trustable = is_trustable_direction(ctx)  # 串接多個指令的一行不適用信任
+        # 不適用信任的兩種情況：一行串接多個指令；以及沒有任何模型看過的內嵌程式碼
+        # （python -c、node -e…，自動審核關閉時連審查都沒有，不能只憑執行檔名稱放行）
+        trustable = is_trustable_direction(ctx) and not (verdict.stage == "manual" and has_inline_code(ctx))
         if trustable and verdict.stage in _TRUST_AUTO_STAGES and sig in self._trusted_sigs:
             opt_id = _pick_allow_once_option(options)
             if opt_id:
@@ -1376,9 +1449,6 @@ class Gateway:
         self._pending_perms[token] = fut
 
         summary = verdict.summary or f"準備執行：{title}"
-        reason = verdict.reason or "需要你手動確認此操作。"
-        impact = verdict.impact or f"類型：{kind or '未知'}"
-        raw_brief = verdict.raw_brief or title
         self._pending_perm_meta[token] = summary
         self._pending_perm_sig[token] = sig
 
@@ -1388,37 +1458,17 @@ class Gateway:
         for opt in options:
             opt_id = str(opt.get("optionId", ""))
             opt_kinds[opt_id] = str(opt.get("kind") or "")
-            label = str(opt.get("name") or opt.get("kind") or opt_id)
+            label = option_label(opt)
             buttons.append([{"text": label, "callback_data": f"perm:{token}:{opt_id}"}])
         # 閥門按鈕：只在「軟性詢問」時出現；硬規則攔截不提供一鍵信任
         if allow_opt_id and trustable and verdict.stage in _SOFT_ASK_STAGES:
             buttons.append(
-                [{"text": f"✅ 允許，之後同類不再問（{sig}）", "callback_data": f"ptrust:{token}:{allow_opt_id}"}]
+                [{"text": f"✅ 允許，之後同類不再問（{sig.split(':', 1)[-1]}）", "callback_data": f"ptrust:{token}:{allow_opt_id}"}]
             )
 
-        # 對照資訊由程式直接列出，不經任何模型：白話說明講錯時，這一段仍然可信
+        # 卡片裡條列的事實由程式直接列出，不經任何模型：模型說明講錯時，這一段仍然可信
         facts = build_facts(ctx, self.approver.trusted_read_domains, self.approver.agent_home)
-        facts_html = "\n".join(f"• {html.escape(f, quote=False)}" for f in facts)
-        facts_plain = "\n".join(f"• {f}" for f in facts)
-        summary_src = "模型說明" if getattr(self.approver, "review_active", True) else "自動審核關閉，未經模型"
-        html_card = (
-            "🛡️ <b>需要你確認一項操作</b>\n\n"
-            f"📌 <b>它在做什麼</b>（{summary_src}）：\n{html.escape(summary, quote=False)}\n\n"
-            f"⚠️ <b>為什麼問你</b>：\n{html.escape(reason, quote=False)}\n\n"
-            f"📎 <b>影響範圍</b>：{html.escape(impact, quote=False)}\n\n"
-            f"🧾 <b>對照資訊</b>（程式直接列出，不經模型）：\n{facts_html}\n"
-            f"• 原始動作：<code>{html.escape(raw_brief, quote=False)}</code>\n\n"
-            "請點選下方按鈕："
-        )
-        plain_card = (
-            "🛡️ 需要你確認一項操作\n\n"
-            f"📌 它在做什麼（{summary_src}）：\n{summary}\n\n"
-            f"⚠️ 為什麼問你：\n{reason}\n\n"
-            f"📎 影響範圍：{impact}\n\n"
-            f"🧾 對照資訊（程式直接列出，不經模型）：\n{facts_plain}\n"
-            f"• 原始動作：{raw_brief}\n\n"
-            "請點選下方按鈕："
-        )
+        html_card, plain_card = build_card(verdict, facts, title)
 
         try:
             await self.tg.send_message(

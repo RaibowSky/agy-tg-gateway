@@ -121,6 +121,7 @@ _RECURSIVE_DELETE_RE = re.compile(
 )
 # Several commands in one line: the first program name says nothing about the rest.
 _COMPOUND_CMD_RE = re.compile(r"[;|&`\r\n]|\$\(")
+REVIEW_OFF_REASON = "自動審核已關閉，請手動確認。"
 _MISSING_SCRIPT = "檔案不存在或不是一般檔案"
 
 DEFAULT_TRUSTED_READ_DOMAINS = ("github.com", "raw.githubusercontent.com", "gist.github.com")
@@ -236,6 +237,8 @@ class ApprovalVerdict:
     impact: str = ""
     raw_brief: str = ""
     scores: dict[str, dict[str, float]] = field(default_factory=dict)
+    hint: str = ""  # what a hard rule or the scoring model said, kept apart from the reviewer's own words
+    explained: bool = True  # False when no model wrote summary/reason (review off or unavailable)
 
 
 def _walk_strings(obj: Any) -> list[str]:
@@ -432,6 +435,19 @@ def _command_text(ctx: ApprovalContext) -> str:
     if isinstance(ctx.raw_input, str):
         return ctx.raw_input
     return ""
+
+
+_INLINE_CODE_RE = re.compile(
+    r"(?<![\w.-])(?:py|python[\d.]*|pythonw|node|deno|bun|ruby|perl|php|powershell|pwsh|cmd|bash|sh|zsh)(?:\.exe)?[\"']?"
+    r"(?:\s+-\S+(?:\s+[A-Za-z]\w*)?)*?\s+(?:-c|-com[a-z]*|-e|--eval|/c)(?=\s|$)",
+    re.IGNORECASE,
+)
+
+
+def has_inline_code(ctx: ApprovalContext) -> bool:
+    """True when an interpreter is handed its program on the command line (`python -c`, `node -e`,
+    `powershell -Command`, `cmd /c`). Such code is in no file, so the script review never reads it."""
+    return bool(_INLINE_CODE_RE.search(_command_text(ctx) or ctx.title or ""))
 
 
 def is_trustable_direction(ctx: ApprovalContext) -> bool:
@@ -668,8 +684,11 @@ def build_raw_brief(ctx: ApprovalContext, limit: int = 220) -> str:
     if not details and ctx.raw_input:
         details.append(_serialize_compact(ctx.raw_input, 120))
 
-    if details:
-        brief = f"{title} → {' '.join(details[0].split())}"
+    detail = " ".join(details[0].split()) if details else ""
+    if detail and detail == " ".join(title.split()):
+        brief = title  # agy often titles a command with the command itself: show it once
+    elif detail:
+        brief = f"{title} → {detail}"
     elif ctx.kind:
         brief = f"{title} ({ctx.kind})"
     else:
@@ -1170,7 +1189,7 @@ class PermissionApprover:
         if not self.review_active:
             # Auto review is off: nothing is sent anywhere, the user decides from the raw facts.
             off_reason = (
-                "自動審核已關閉，請手動確認。"
+                REVIEW_OFF_REASON
                 if not self.auto_review
                 else f"{_NO_PROVIDER_NOTE}，無法自動審核，請手動確認。"
             )
@@ -1181,6 +1200,8 @@ class PermissionApprover:
                 reason=risk_hint or off_reason,
                 impact=f"操作類型：{ctx.kind or '未知'}",
                 raw_brief=raw_brief,
+                hint=risk_hint,
+                explained=False,
             )
         user_msg = format_clean_input(ctx, self.agent_home)
         if explain_only:
@@ -1222,6 +1243,7 @@ class PermissionApprover:
                     reason=reason,
                     impact=impact,
                     raw_brief=raw_brief,
+                    hint=risk_hint,
                 )
 
             if decision == "allow":
@@ -1257,7 +1279,12 @@ class PermissionApprover:
             reason=risk_hint or "自動審批服務暫時無回應，為安全起見請手動確認。",
             impact=f"操作類型：{ctx.kind or '未知'}",
             raw_brief=raw_brief,
+            hint=risk_hint,
+            explained=False,
         )
+
+
+AUDIT_MAX_BYTES = 5 * 1024 * 1024
 
 
 def append_audit_record(audit_path: str, record: dict[str, Any]) -> None:
@@ -1268,6 +1295,10 @@ def append_audit_record(audit_path: str, record: dict[str, Any]) -> None:
         parent = os.path.dirname(os.path.abspath(audit_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
+        # Keep the log bounded: past the limit the file becomes <name>.1.jsonl (one old copy is kept).
+        if os.path.isfile(audit_path) and os.path.getsize(audit_path) > AUDIT_MAX_BYTES:
+            stem, ext = os.path.splitext(audit_path)
+            os.replace(audit_path, f"{stem}.1{ext}")
         with open(audit_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError as exc:
