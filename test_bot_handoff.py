@@ -1,0 +1,126 @@
+"""Regression: a summary left pending by /compact must reach agy even after a long idle gap."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+
+os.environ.setdefault("TELEGRAM_BOT_TOKEN", "1:test")
+os.environ.setdefault("ALLOWED_USER_IDS", "1")
+
+from bot import Gateway  # noqa: E402
+from compactor import SessionCompactor  # noqa: E402
+
+
+class FakeTG:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_message(self, chat_id, text, reply_markup=None, parse_mode=""):
+        self.sent.append(text)
+        return len(self.sent)
+
+    async def edit_message(self, chat_id, message_id, text, reply_markup=None, parse_mode=""):
+        self.sent.append(text)
+
+    async def edit_markdown(self, chat_id, message_id, markdown, reply_markup=None, retry=True):
+        self.sent.append(markdown)
+
+    async def send_markdown(self, chat_id, markdown):
+        self.sent.append(markdown)
+        return len(self.sent)
+
+
+class FakeACP:
+    cwd = "."
+    current_model = "gemini-4-hydrogen"
+
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+        self.new_sessions = 0
+
+    async def new_session(self, cwd=None, keep_overrides=False):
+        self.new_sessions += 1
+        return "sid"
+
+    async def prompt(self, text, images=None, timeout=600.0):
+        self.prompts.append(text)
+        return {"stopReason": "end_turn"}
+
+
+class Decider(SessionCompactor):
+    """Compactor whose idle decision is scripted."""
+
+    def __init__(self, action: str) -> None:
+        super().__init__(idle_minutes=15.0)
+        self._scripted = action
+        self.consulted = 0
+
+    async def decide_idle_action(self, new_user_text):
+        self.consulted += 1
+        return self._scripted, ("• 重新壓縮的摘要" if self._scripted == "compact" else "")
+
+
+def make_gateway(compactor: SessionCompactor) -> Gateway:
+    gw = Gateway.__new__(Gateway)
+    gw.tg, gw.acp, gw.compactor = FakeTG(), FakeACP(), compactor
+    gw._turn_lock = asyncio.Lock()
+    gw._active_chat_id = None
+    gw._active_user_prompt = ""
+    gw._pending_handoff = ""
+    gw._stream_msg_id = None
+    gw._stream_buf = []
+    gw._tool_status = ""
+    gw._last_edit_ts = 0.0
+    return gw
+
+
+def make_idle(comp: SessionCompactor) -> None:
+    comp._last_activity_ts -= 16 * 60  # 16 minutes ago
+    assert comp.should_compact()
+
+
+async def test_pending_handoff_survives_idle() -> None:
+    summary = "• 主題：Telegram Serverless 評估"
+    # Whatever the idle decision would say, the pending /compact summary must go out this turn.
+    for scripted in ("continue", "fresh", "compact"):
+        comp = Decider(scripted)
+        gw = make_gateway(comp)
+        comp.seed_summary(summary)  # state left behind by /compact
+        gw._pending_handoff = summary
+        make_idle(comp)
+
+        await gw._handle_user_prompt(1, "剛剛那三個方案的價格是多少？")
+        assert len(gw.acp.prompts) == 1 and summary in gw.acp.prompts[0], (scripted, gw.acp.prompts)
+        assert "剛剛那三個方案的價格是多少？" in gw.acp.prompts[0]
+        assert comp.consulted == 0, f"{scripted}: idle decision ran while a handoff was pending"
+        assert gw._pending_handoff == "" and gw.acp.new_sessions == 0
+
+        await gw._handle_user_prompt(1, "謝謝")  # the summary must not be repeated
+        assert gw.acp.prompts[1] == "謝謝", gw.acp.prompts[1]
+    print("PASS: test_pending_handoff_survives_idle")
+
+
+async def test_idle_branches_without_pending() -> None:
+    for action, want_new, want_handoff in (("continue", 0, False), ("fresh", 1, False), ("compact", 1, True)):
+        comp = Decider(action)
+        gw = make_gateway(comp)
+        comp.record_turn("幫我看這篇", "這篇在講 Telegram Serverless。")
+        make_idle(comp)
+        await gw._handle_user_prompt(1, "新訊息")
+        assert comp.consulted == 1 and gw.acp.new_sessions == want_new, (action, gw.acp.new_sessions)
+        assert ("重新壓縮的摘要" in gw.acp.prompts[0]) == want_handoff, (action, gw.acp.prompts[0])
+        assert "新訊息" in gw.acp.prompts[0]
+    print("PASS: test_idle_branches_without_pending")
+
+
+async def main() -> int:
+    await test_pending_handoff_survives_idle()
+    await test_idle_branches_without_pending()
+    print("ALL HANDOFF TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
