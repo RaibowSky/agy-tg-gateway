@@ -112,7 +112,8 @@ class SessionCompactor:
         return max(0.0, current - self._last_activity_ts)
 
     def should_compact(self, now: Optional[float] = None) -> bool:
-        if self.idle_minutes <= 0 or not self._turns:
+        # Without a model there is nothing to judge the new message with, so the session is kept as is.
+        if self.idle_minutes <= 0 or not self._turns or not self.llm.active:
             return False
         sec = self.idle_seconds(now)
         if sec is None:
@@ -122,6 +123,8 @@ class SessionCompactor:
     def status_summary(self, now: Optional[float] = None) -> str:
         if self.idle_minutes <= 0:
             return "停用（永遠沿用同一個 Session）"
+        if not self.llm.active:
+            return "停用（未填 GEMINI_API_KEY，永遠沿用同一個 Session；可用 /new 或 /compact 手動切換）"
         sec = self.idle_seconds(now)
         if not self._turns or sec is None:
             return f"待命（閒置超過 {self.idle_minutes:g} 分自動壓縮交接）"
@@ -184,7 +187,7 @@ class SessionCompactor:
         if not self._turns:
             return "fresh", ""
         if not self.llm.active:
-            return "compact", self._fallback_summary()
+            return "continue", ""
         try:
             content = await generate_text(
                 self.client,

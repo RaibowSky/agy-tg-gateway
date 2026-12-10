@@ -16,7 +16,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
 
 def test_warm_cold_boundaries() -> None:
-    comp = SessionCompactor(idle_minutes=15.0)
+    comp = SessionCompactor(llm=LLMConfig("dummy-key"), idle_minutes=15.0)
     assert not comp.should_compact(), "Empty session must not compact"
     assert "待命" in comp.status_summary()
 
@@ -48,6 +48,12 @@ def test_warm_cold_boundaries() -> None:
     comp_off.record_turn("hi", "hello")
     assert not comp_off.should_compact(now=comp_off._last_activity_ts + 999999)
     assert "停用" in comp_off.status_summary()
+
+    # No key: nothing can judge the new message, so an idle session is simply kept
+    comp_nokey = SessionCompactor(idle_minutes=15.0)
+    comp_nokey.record_turn("hi", "hello")
+    assert not comp_nokey.should_compact(now=comp_nokey._last_activity_ts + 999999)
+    assert "GEMINI_API_KEY" in comp_nokey.status_summary()
 
     print("PASS: test_warm_cold_boundaries")
 
@@ -173,6 +179,10 @@ async def main() -> int:
     await test_idle_decision_mocked()
     await test_live_idle_decision()
     test_warm_cold_boundaries()
+    nokey = SessionCompactor(idle_minutes=15.0)
+    nokey.record_turn("hi", "hello")
+    assert await nokey.decide_idle_action("new") == ("continue", ""), "no key must keep the session"
+    await nokey.close()
     test_handoff_prompt_format()
     await test_fallback_on_error()
     await test_live_compaction()

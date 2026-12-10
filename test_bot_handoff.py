@@ -10,7 +10,8 @@ os.environ.setdefault("TELEGRAM_BOT_TOKEN", "1:test")
 os.environ.setdefault("ALLOWED_USER_IDS", "1")
 
 from bot import Gateway  # noqa: E402
-from compactor import SessionCompactor  # noqa: E402
+from compactor import SessionCompactor
+from llm import LLMConfig  # noqa: E402
 
 
 class FakeTG:
@@ -53,7 +54,7 @@ class Decider(SessionCompactor):
     """Compactor whose idle decision is scripted."""
 
     def __init__(self, action: str) -> None:
-        super().__init__(idle_minutes=15.0)
+        super().__init__(llm=LLMConfig("dummy-key"), idle_minutes=15.0)
         self._scripted = action
         self.consulted = 0
 

@@ -80,7 +80,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ### 會送出什麼資料、花多少錢
 * 自動審核開啟時，每次審核會把**你最近的訊息、工具名稱與參數、被執行腳本的內容**送到 Google AI Studio。
-* 閒置交接的摘要與自動審核開關無關：只要有填 `GEMINI_API_KEY`，就會把最近的對話紀錄送去做摘要。不想送出就不要填金鑰，或把 `SESSION_IDLE_COMPACT_MINUTES` 設為 `0`。
+* 閒置交接與自動審核開關無關：只要有填 `GEMINI_API_KEY`，閒置後的下一則訊息就會連同最近的對話紀錄送去判斷與做摘要。不想送出就不要填金鑰，或把 `SESSION_IDLE_COMPACT_MINUTES` 設為 `0`，兩者都會一律沿用原對話。
 * 沒填金鑰時，Gateway 本身不會把任何內容送到模型服務。
 * 免費層的請求內容可能被 Google 用於改進產品，付費層不會。
 
@@ -120,7 +120,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 * `/status`：查看 `agy acp` 與審批閘門狀態
 
 ### 閒置交接
-對話閒置超過 `SESSION_IDLE_COMPACT_MINUTES` 分鐘後的下一則訊息，會先判斷：追問細節 → 沿用原對話；延續話題 → 壓縮成前情提要後開新對話；新話題 → 直接開新對話。
+對話閒置超過 `SESSION_IDLE_COMPACT_MINUTES` 分鐘後的下一則訊息，會先判斷：追問細節 → 沿用原對話；延續話題 → 壓縮成前情提要後開新對話；新話題 → 直接開新對話。這個判斷需要 `GEMINI_API_KEY`；沒填金鑰時不做閒置交接，一律沿用原對話，要換請用 `/new` 或 `/compact`（沒金鑰時 `/compact` 的前情提要只是最近兩輪對話的截斷原文）。
 沒有填 `GEMINI_API_KEY` 時，一律用本機的簡單摘要開新對話。設為 `0` 可關閉。
 
 對話進度與 Telegram offset 存在 `gateway_state.json`，重啟後可接續。
