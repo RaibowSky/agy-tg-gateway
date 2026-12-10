@@ -9,7 +9,7 @@
 
 目前只在 Windows 上測試過。`agy acp` 在 macOS 與 Linux 也有，程式本身是一般的 Python，理論上可以直接跑（啟動方式見下方），但沒有實測；遇到問題可以請 Antigravity 自己依你的系統調整。
 
-> 使用前請自行確認符合 Antigravity 的服務條款。這個專案是給「一個人用自己的帳號遙控自己的電腦」設計的，
+> 使用前請自行確認符合 [Antigravity 的服務條款](https://antigravity.google/terms)。這個專案是給「一個人用自己的帳號遙控自己的電腦」設計的，
 > 請不要拿來多人共用或輪替帳號。
 
 ---
