@@ -109,6 +109,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 * 直接傳文字／圖片／檔案：轉發給 `agy acp` 並即時串流回覆。檔案存進工作目錄的 `_inbox/` 供 `agy` 讀取。
 * `/new`：開啟全新對話
 * `/compact`：立即壓縮前情提要並開啟新對話
+* `/topics [關鍵字]`：列出先前保留的話題，點一下回到那個對話；`/topics clear` 清空清單
 * `/cwd <路徑>`：切換工作目錄並開新對話。只能切到 `DEFAULT_CWD` 或 `.env` 的 `ALLOWED_CWDS` 列出的資料夾（含子資料夾）
 * `/file [路徑]`：把工作目錄內的檔案傳回 Telegram（不帶參數列出可用檔案）；`agy` 放進 `_outbox/` 的產出會在回合結束時自動傳給你
 * `/model`：切換模型與思考深度（不帶參數顯示按鈕選單）。只對目前對話生效，`/new` 後回到 `.env` 的預設
@@ -121,6 +122,11 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ### 閒置交接
 對話閒置超過 `SESSION_IDLE_COMPACT_MINUTES` 分鐘後的下一則訊息，會先判斷：追問細節 → 沿用原對話；延續話題 → 壓縮成前情提要後開新對話；新話題 → 直接開新對話。這個判斷需要 `GEMINI_API_KEY`；沒填金鑰時不做閒置交接，一律沿用原對話，要換請用 `/new` 或 `/compact`（沒金鑰時 `/compact` 的前情提要只是最近兩輪對話的截斷原文）。
+
+### 話題保留
+每次換新對話（`/new`、`/compact`、`/cwd`，或閒置後自動切換）時，舊對話會記在本機的 `gateway_state.json`，最多 10 個。`/topics` 列出它們，`/topics 關鍵字` 用你當時說過的話篩選（多個字以空白分隔，要全部符合）。點選後會回到原本的 agy session，是完整上下文，不是摘要；離開的那個對話也會被保留。
+
+有填 `GEMINI_API_KEY` 時，閒置後的判斷會把這些話題的標題一併送出：新訊息若明顯在講某個舊話題，會自動回到那個對話。對話進行中不會自動切換，要切請用 `/topics`。舊對話存在 agy 那一側，agy 把它清掉或換了帳號就回不去。
 沒有填 `GEMINI_API_KEY` 時，一律用本機的簡單摘要開新對話。設為 `0` 可關閉。
 
 對話進度與 Telegram offset 存在 `gateway_state.json`，重啟後可接續。

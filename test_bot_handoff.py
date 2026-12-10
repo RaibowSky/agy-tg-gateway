@@ -20,10 +20,14 @@ class FakeTG:
 
     async def send_message(self, chat_id, text, reply_markup=None, parse_mode=""):
         self.sent.append(text)
+        self.markup = reply_markup
         return len(self.sent)
 
     async def edit_message(self, chat_id, message_id, text, reply_markup=None, parse_mode=""):
         self.sent.append(text)
+
+    async def answer_callback(self, callback_query_id, text=""):
+        pass
 
     async def edit_markdown(self, chat_id, message_id, markdown, reply_markup=None, retry=True):
         self.sent.append(markdown)
@@ -40,10 +44,20 @@ class FakeACP:
     def __init__(self) -> None:
         self.prompts: list[str] = []
         self.new_sessions = 0
+        self.cwd = os.getcwd()
+        self.session_id = "sid-0"
+        self.resumed: list[str] = []
+        self.current_model = ""
 
     async def new_session(self, cwd=None, keep_overrides=False):
         self.new_sessions += 1
-        return "sid"
+        self.session_id = f"sid-{self.new_sessions}"
+        return self.session_id
+
+    async def resume_session(self, session_id, cwd=None):
+        self.resumed.append(session_id)
+        self.session_id = session_id
+        return session_id
 
     async def prompt(self, text, images=None, timeout=600.0):
         self.prompts.append(text)
@@ -58,8 +72,11 @@ class Decider(SessionCompactor):
         self._scripted = action
         self.consulted = 0
 
-    async def decide_idle_action(self, new_user_text):
+    async def decide_idle_action(self, new_user_text, topics=()):
         self.consulted += 1
+        self.topics_seen = list(topics)
+        if self._scripted == "resume":
+            return "resume", "0"
         return self._scripted, ("• 重新壓縮的摘要" if self._scripted == "compact" else "")
 
 
@@ -70,6 +87,12 @@ def make_gateway(compactor: SessionCompactor) -> Gateway:
     gw._active_chat_id = None
     gw._active_user_prompt = ""
     gw._pending_handoff = ""
+    gw.default_cwd = os.getcwd()
+    gw._trusted_sigs = set()
+    gw._state_path = ""
+    gw._tg_offset = 0
+    gw._user_history = []
+    gw.allowed_users = {1}
     gw._stream_msg_id = None
     gw._stream_buf = []
     gw._tool_status = ""
@@ -103,6 +126,40 @@ async def test_pending_handoff_survives_idle() -> None:
     print("PASS: test_pending_handoff_survives_idle")
 
 
+async def test_kept_topics() -> None:
+    """A replaced conversation is kept, can be found by keyword, and is resumed as the same agy session."""
+    comp = Decider("fresh")
+    gw = make_gateway(comp)
+    comp.record_turn("幫我分析 sales.csv 的地區營收", "北區最高。")
+    make_idle(comp)
+    await gw._handle_user_prompt(1, "台北明天會下雨嗎")  # judged a new topic -> old one is kept
+    assert [t["sid"] for t in gw._topic_list()] == ["sid-0"] and gw.acp.session_id == "sid-1"
+    assert gw._topic_list()[0]["title"].startswith("幫我分析 sales.csv")
+
+    assert gw._find_topics("SALES 營收") and not gw._find_topics("sales 天氣")
+    await gw._handle_command(1, "/topics 營收")
+    markup = gw.tg.markup
+    assert markup["inline_keyboard"][0][0]["callback_data"] == "topic:sid-0", markup
+    await gw._handle_command(1, "/topics 找不到的字")
+    assert "沒有符合" in gw.tg.sent[-1]
+
+    # Pressing the button goes back to sid-0 and keeps the conversation we just left.
+    await gw._handle_callback({"id": "c", "from": {"id": 1}, "data": "topic:sid-0",
+                               "message": {"chat": {"id": 1, "type": "private"}, "message_id": 5}})
+    assert gw.acp.resumed == ["sid-0"] and gw.acp.session_id == "sid-0"
+    assert [t["sid"] for t in gw._topic_list()] == ["sid-1"], gw._topic_list()
+    assert comp.has_turns and gw._user_history == ["幫我分析 sales.csv 的地區營收"]
+
+    # After an idle gap the model may pick a kept topic: the titles are offered and the session resumed.
+    comp._scripted = "resume"
+    make_idle(comp)
+    await gw._handle_user_prompt(1, "剛剛問的天氣，那後天呢")
+    assert comp.topics_seen == ["台北明天會下雨嗎"], comp.topics_seen
+    assert gw.acp.resumed == ["sid-0", "sid-1"] and gw.acp.prompts[-1] == "剛剛問的天氣，那後天呢"
+    assert [t["sid"] for t in gw._topic_list()] == ["sid-0"]
+    print("PASS: test_kept_topics")
+
+
 async def test_idle_branches_without_pending() -> None:
     for action, want_new, want_handoff in (("continue", 0, False), ("fresh", 1, False), ("compact", 1, True)):
         comp = Decider(action)
@@ -119,6 +176,7 @@ async def test_idle_branches_without_pending() -> None:
 async def main() -> int:
     await test_pending_handoff_survives_idle()
     await test_idle_branches_without_pending()
+    await test_kept_topics()
     print("ALL HANDOFF TESTS PASSED")
     return 0
 

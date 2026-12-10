@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import httpx
 
@@ -29,6 +29,20 @@ _DECIDE_SCHEMA = {
     },
     "required": ["action", "summary"],
 }
+
+def _decide_schema(with_topics: bool) -> dict[str, Any]:
+    if not with_topics:
+        return _DECIDE_SCHEMA
+    return {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["fresh", "compact", "continue", "resume"]},
+            "topic": {"type": "integer"},
+            "summary": {"type": "string"},
+        },
+        "required": ["action", "summary"],
+    }
+
 
 _COMPACT_SYSTEM_PROMPT = (
     "你是對話交接摘要助手。請將以下「使用者」與「AI 助手」的對話紀錄，"
@@ -55,6 +69,12 @@ _DECIDE_SYSTEM_PROMPT = (
 )
 
 _VALID_ACTIONS = ("fresh", "compact", "continue")
+
+_RESUME_PROMPT = (
+    "\n另外有一份「已保留的舊話題」清單。若新訊息明顯是在講其中某一個舊話題（而不是目前這段對話），"
+    '就輸出 {"action": "resume", "topic": <清單編號>, "summary": ""}，系統會直接回到那個舊對話。'
+    "只有相當確定時才選 resume；不確定就照上面三種判斷。"
+)
 
 
 class SessionCompactor:
@@ -100,6 +120,17 @@ class SessionCompactor:
         if len(self._turns) > self.max_turns:
             self._turns = self._turns[-self.max_turns :]
         self._last_activity_ts = time.monotonic()
+
+    def topic_snapshot(self, keep_turns: int = 6) -> dict[str, Any]:
+        """What is needed to list this conversation as a kept topic and to pick it up again."""
+        asked = [u for u, _ in self._turns if u and u != "[前情提要]"]
+        first = asked[0] if asked else (self._turns[0][1] if self._turns else "")
+        title = " ".join(first.split())
+        return {
+            "title": title[:60] + ("…" if len(title) > 60 else ""),
+            "text": " / ".join(" ".join(u.split()) for u in asked)[:600],
+            "turns": [list(t) for t in self._turns[-keep_turns:]],
+        }
 
     def reset(self) -> None:
         self._turns.clear()
@@ -177,11 +208,13 @@ class SessionCompactor:
             logger.warning("Compactor error (%s: %s); using fallback", type(exc).__name__, str(exc)[:200])
             return self._fallback_summary()
 
-    async def decide_idle_action(self, new_user_text: str) -> tuple[str, str]:
+    async def decide_idle_action(self, new_user_text: str, topics: Sequence[str] = ()) -> tuple[str, str]:
         """Decide how to resume after an idle gap.
 
         Returns (action, summary): "fresh" = new session without context, "continue" = keep the
         existing session untouched, "compact" = new session seeded with `summary`.
+        With `topics` (titles of kept earlier conversations) it may also return
+        ("resume", "<index into topics>").
         Any failure degrades to "compact" with the plain summarizer, i.e. the previous behaviour.
         """
         if not self._turns:
@@ -192,12 +225,13 @@ class SessionCompactor:
             content = await generate_text(
                 self.client,
                 self.llm,
-                system=_DECIDE_SYSTEM_PROMPT,
+                system=_DECIDE_SYSTEM_PROMPT + (_RESUME_PROMPT if topics else ""),
                 user=(
                     f"[先前對話紀錄]\n{self._build_transcript()}\n\n"
-                    f"[新訊息]\n{(new_user_text or '(無文字，僅圖片)')[:1500]}"
+                    + ("[已保留的舊話題]\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(topics, 1)) + "\n\n" if topics else "")
+                    + f"[新訊息]\n{(new_user_text or '(無文字，僅圖片)')[:1500]}"
                 ),
-                json_schema=_DECIDE_SCHEMA,
+                json_schema=_decide_schema(bool(topics)),
                 temperature=0.0,
                 timeout=25.0,
             )
@@ -207,6 +241,11 @@ class SessionCompactor:
                 raise ValueError("non-JSON decision")
             action = str(parsed.get("action") or "").strip().lower()
             summary = str(parsed.get("summary") or "").strip()[:1500]
+            if action == "resume" and topics:
+                index = int(parsed.get("topic") or 0) - 1
+                if not 0 <= index < len(topics):
+                    raise ValueError(f"resume with bad topic {parsed.get('topic')!r}")
+                return "resume", str(index)
             if action not in _VALID_ACTIONS:
                 raise ValueError(f"unknown action {action!r}")
             if action == "compact" and not summary:

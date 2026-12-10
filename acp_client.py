@@ -227,6 +227,33 @@ class ACPClient:
                 )
         return sid
 
+    async def resume_session(self, session_id: str, cwd: Optional[str] = None) -> str:
+        """Go back to an earlier session that agy still keeps, with its full context."""
+        if cwd:
+            self.cwd = os.path.abspath(cwd)
+        if not self.is_running or not self._initialized:
+            await self.start()
+        res = await self.request(
+            "session/resume",
+            {"sessionId": session_id, "cwd": self.cwd, "mcpServers": []},
+            timeout=30.0,
+        )
+        self._session_id = session_id
+        self.session_model = ""
+        self.session_thought_level = ""
+        if isinstance(res, dict):
+            self.current_mode = ((res.get("modes") or {}).get("currentModeId")) or "default"
+            self.current_model = ((res.get("models") or {}).get("currentModelId")) or self.current_model
+            self._sync_config_options(res.get("configOptions"))
+        if self.mode and self.mode != self.current_mode:
+            try:
+                await self.request("session/set_mode", {"sessionId": session_id, "modeId": self.mode}, timeout=15.0)
+                self.current_mode = self.mode
+            except Exception as exc:
+                logger.warning("Could not set session mode %r on resumed session: %s", self.mode, exc)
+        logger.info("ACP session resumed: %s (cwd=%s)", session_id, self.cwd)
+        return session_id
+
     def _sync_config_options(self, config_options: Any) -> None:
         if not isinstance(config_options, list):
             return

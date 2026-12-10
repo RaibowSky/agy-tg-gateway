@@ -63,6 +63,7 @@ OUTBOX_DIR_NAME = "_outbox"
 BURST_WAIT_SEC = 1.5  # 等同一批訊息到齊（相簿、留言＋轉傳）再合併成一個回合
 MAX_QUEUED_TURNS = 8  # 忙碌時最多排隊幾個回合
 MAX_USER_HISTORY = 4
+MAX_TOPICS = 10  # earlier conversations kept for /topics
 DEFAULT_BREAKER_THRESHOLD = 2
 _TRUTHY = ("1", "true", "yes", "on")
 # 可以被「之後同類不再問」閥門放行的詢問：模型的軟性詢問，以及自動審核關閉時的一般詢問
@@ -364,6 +365,7 @@ class Gateway:
     _state_path: str = ""
     _tg_offset: int = 0
     _needs_restart_handoff: bool = False
+    _topics: Optional[list[dict[str, Any]]] = None
 
     def __init__(self) -> None:
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -493,10 +495,69 @@ class Gateway:
             self.compactor.import_state(data.get("compactor"))
             if self.compactor.has_turns and not self._pending_handoff:
                 self._needs_restart_handoff = True
+            raw_topics = data.get("topics") or []
+            if isinstance(raw_topics, list):
+                self._topics = [t for t in raw_topics if isinstance(t, dict) and t.get("sid")][:MAX_TOPICS]
             logger.info("Restored gateway state (offset=%s, turns=%s)", self._tg_offset, self.compactor.has_turns)
         except Exception as exc:
             logger.debug("State load skipped: %s", exc)
         return cwd
+
+    # ── 話題保留：開新對話時把舊的記下來，之後可以回到原本的 agy session ──
+    def _topic_list(self) -> list[dict[str, Any]]:
+        if self._topics is None:
+            self._topics = []
+        return self._topics
+
+    def _topic_entry(self) -> Optional[dict[str, Any]]:
+        sid = getattr(self.acp, "session_id", None)
+        if not sid or not self.compactor.has_turns:
+            return None
+        return {"sid": sid, "cwd": self.acp.cwd, "ts": time.time(), **self.compactor.topic_snapshot()}
+
+    def _keep_topic(self, entry: Optional[dict[str, Any]]) -> None:
+        if not entry:
+            return
+        topics = self._topic_list()
+        topics[:] = [entry] + [t for t in topics if t.get("sid") != entry["sid"]]
+        del topics[MAX_TOPICS:]
+
+    def _archive_topic(self) -> None:
+        """Call right before the current conversation is replaced by a new one."""
+        self._keep_topic(self._topic_entry())
+
+    def _find_topics(self, query: str) -> list[dict[str, Any]]:
+        words = query.lower().split()
+        return [
+            t for t in self._topic_list()
+            if all(w in f"{t.get('title', '')} {t.get('text', '')}".lower() for w in words)
+        ]
+
+    async def _resume_topic(self, entry: dict[str, Any]) -> None:
+        cwd = str(entry.get("cwd") or "")
+        if not os.path.isdir(cwd) or not self._cwd_allowed(cwd):
+            raise RuntimeError("這個話題的工作目錄已不存在或不在允許範圍內")
+        current = self._topic_entry()
+        await self.acp.resume_session(str(entry["sid"]), cwd)
+        topics = self._topic_list()
+        topics[:] = [t for t in topics if t.get("sid") != entry["sid"]]
+        if current and current["sid"] != entry["sid"]:
+            self._keep_topic(current)
+        turns = entry.get("turns") or []
+        self.compactor.reset()
+        self.compactor.import_state({"turns": turns, "last_activity_epoch": time.time()})
+        self._user_history = [str(t[0]) for t in turns if t and t[0] != "[前情提要]"][-MAX_USER_HISTORY:]
+        self._pending_handoff = ""
+        self._needs_restart_handoff = False
+        self._trusted_sigs.clear()
+        self._save_state()
+
+    @staticmethod
+    def _topic_age(entry: dict[str, Any]) -> str:
+        minutes = int(max(0.0, time.time() - float(entry.get("ts") or 0)) // 60)
+        if minutes < 60:
+            return f"{minutes} 分鐘前"
+        return f"{minutes // 60} 小時前" if minutes < 2880 else f"{minutes // 1440} 天前"
 
     def _save_state(self) -> None:
         if not self._state_path:
@@ -508,6 +569,7 @@ class Gateway:
                 "cwd": cwd_val,
                 "user_history": list(self._user_history[-MAX_USER_HISTORY:]),
                 "pending_handoff": self._pending_handoff,
+                "topics": self._topic_list(),
                 "compactor": self.compactor.export_state(),
             }
             tmp = f"{self._state_path}.tmp"
@@ -977,6 +1039,7 @@ class Gateway:
                 "指令列表：\n"
                 "/new — 開啟全新的 Antigravity 對話\n"
                 "/compact — 立即壓縮前情提要並開啟新對話\n"
+                "/topics [關鍵字] — 列出先前保留的話題，點一下回到那個對話（完整上下文）\n"
                 "/cwd <路徑> — 切換工作目錄並開新對話\n"
                 "/file [路徑] — 將工作目錄內的檔案傳送到 Telegram（不帶參數列出可用檔案）\n"
                 "/model — 切換模型與思考深度（只對目前對話生效，/new 後回到預設）\n"
@@ -992,6 +1055,7 @@ class Gateway:
                 await self.acp.cancel()
             dropped = self._clear_queue()
             try:
+                self._archive_topic()
                 sid = await self.acp.new_session(self.acp.cwd)
                 self.compactor.reset()
                 self._user_history = []
@@ -1003,6 +1067,31 @@ class Gateway:
                 await self.tg.send_message(chat_id, f"✅ 已開啟新對話\n{extra}Session: {sid}\nCWD: {self.acp.cwd}")
             except Exception as exc:
                 await self.tg.send_message(chat_id, f"❌ 開啟新對話失敗：{exc}")
+        elif cmd == "/topics":
+            query = arg.strip()
+            if query.lower() in ("clear", "清空", "清除"):
+                n = len(self._topic_list())
+                self._topic_list().clear()
+                self._save_state()
+                await self.tg.send_message(chat_id, f"🧹 已清空保留的話題（原有 {n} 個）。agy 自己的對話紀錄不受影響。")
+                return
+            found = self._find_topics(query)
+            if not found:
+                hint = f"沒有符合「{query}」的話題。" if query else "目前沒有保留的話題。"
+                await self.tg.send_message(
+                    chat_id, f"{hint}\n開新對話（/new、/compact 或閒置後自動切換）時，舊的會自動保留在這裡，最多 {MAX_TOPICS} 個。"
+                )
+                return
+            head = f"🗂️ 符合「{query}」的話題" if query else "🗂️ 保留的話題"
+            buttons = [
+                [{"text": f"{t.get('title') or '(無標題)'}｜{self._topic_age(t)}"[:60], "callback_data": f"topic:{str(t['sid'])[:40]}"}]
+                for t in found
+            ]
+            await self.tg.send_message(
+                chat_id,
+                f"{head}（點一下回到那個對話；/topics 關鍵字 可篩選）：",
+                reply_markup={"inline_keyboard": buttons},
+            )
         elif cmd == "/trust":
             sub = arg.strip().lower()
             if sub in ("clear", "reset", "清空", "清除"):
@@ -1047,6 +1136,7 @@ class Gateway:
             notice_id = await self.tg.send_message(chat_id, "🗜️ 正在壓縮前情提要並開啟新對話...")
             try:
                 summary = await self.compactor.compact_summary()
+                self._archive_topic()
                 sid = await self.acp.new_session(self.acp.cwd, keep_overrides=True)
                 self.compactor.reset()
                 self.compactor.seed_summary(summary)
@@ -1077,6 +1167,7 @@ class Gateway:
                 await self.acp.cancel()
             dropped = self._clear_queue()
             try:
+                self._archive_topic()
                 sid = await self.acp.new_session(target)
                 self.compactor.reset()
                 self._user_history = []
@@ -1232,14 +1323,21 @@ class Gateway:
                     f"⏱️ 對話已閒置 {idle_min} 分鐘，正在判斷要沿用、壓縮還是開新對話...",
                 )
                 try:
-                    action, summary = await self.compactor.decide_idle_action(text)
+                    kept = list(self._topic_list())
+                    action, summary = await self.compactor.decide_idle_action(text, [t.get("title") or "" for t in kept])
                     logger.info("Idle resume decision after %s min: %s", idle_min, action)
-                    if action == "continue":
+                    if action == "resume":
+                        # 新訊息在講某個保留的舊話題：回到那個 agy session（完整上下文）
+                        entry = kept[int(summary)]
+                        await self._resume_topic(entry)
+                        notice = f"↩️ 對話已閒置 {idle_min} 分鐘，判斷你在講先前的話題「{entry.get('title')}」，已回到那個對話。"
+                    elif action == "continue":
                         # 追問細節：沿用原對話（保留完整上下文，不壓縮）
                         self.compactor.touch()
                         notice = f"♻️ 對話已閒置 {idle_min} 分鐘，判斷你在追問先前內容的細節，沿用原對話（不壓縮）。"
                     elif action == "fresh":
                         # 全新話題：開新對話、不帶摘要，模型回到預設
+                        self._archive_topic()
                         await self.acp.new_session(self.acp.cwd)
                         self.compactor.reset()
                         self._user_history = []
@@ -1249,6 +1347,7 @@ class Gateway:
                             f"（模型：{self.acp.current_model or '預設'}）。"
                         )
                     else:
+                        self._archive_topic()
                         await self.acp.new_session(self.acp.cwd, keep_overrides=True)
                         self.compactor.reset()
                         self.compactor.seed_summary(summary)
@@ -1600,6 +1699,26 @@ class Gateway:
                     await self.tg.edit_message(chat_id, msg_id, done_text, reply_markup={"inline_keyboard": []})
             else:
                 await self.tg.answer_callback(cb_id, "此權限請求已過期")
+        elif data.startswith("topic:"):
+            if self._turn_lock.locked():
+                await self.tg.answer_callback(cb_id, "有任務執行中，請稍後再切")
+                return
+            entry = next((t for t in self._topic_list() if str(t.get("sid", ""))[:40] == data[6:]), None)
+            if not entry:
+                await self.tg.answer_callback(cb_id, "這個話題已不在清單裡")
+                return
+            try:
+                await self._resume_topic(entry)
+                await self.tg.answer_callback(cb_id, "已回到這個話題")
+                done = f"↩️ 已回到話題：{entry.get('title')}\nSession: {entry['sid']}\nCWD: {entry.get('cwd')}"
+            except Exception as exc:
+                await self.tg.answer_callback(cb_id, "切換失敗")
+                done = f"❌ 無法回到這個話題：{exc}"
+            if chat_id and msg_id:
+                try:
+                    await self.tg.edit_message(chat_id, msg_id, done, reply_markup={"inline_keyboard": []})
+                except Exception:
+                    pass
         elif data.startswith(("set_model:", "set_think:", "gset_model:", "gset_think:")):
             if self._turn_lock.locked():
                 await self.tg.answer_callback(cb_id, "有任務執行中，請稍後再切")
