@@ -372,7 +372,21 @@ def extract_paths(ctx: ApprovalContext) -> list[str]:
     return paths
 
 
+_WINDOWS_ABS_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+
+def _foreign_absolute(path_str: str) -> bool:
+    """A Windows drive or UNC path seen on a non-Windows system.
+
+    There it would parse as a relative name and look like it sits inside the workspace;
+    it is treated as outside instead, so the question is asked.
+    """
+    return os.name != "nt" and bool(_WINDOWS_ABS_RE.match(path_str.strip()))
+
+
 def _is_within_cwd(path_str: str, cwd: str) -> bool:
+    if _foreign_absolute(path_str):
+        return False
     base = os.path.abspath(cwd)
     expanded = os.path.expanduser(path_str)
     candidate = os.path.abspath(expanded if os.path.isabs(expanded) else os.path.join(base, expanded))
@@ -543,6 +557,8 @@ def _script_sensitive_hit(text: str) -> Optional[str]:
 
 def _is_within_dir(path_str: str, base_dir: str, cwd: str) -> bool:
     expanded = _expand_env(path_str)
+    if _foreign_absolute(expanded):
+        return False
     candidate = os.path.abspath(expanded if os.path.isabs(expanded) else os.path.join(os.path.abspath(cwd), expanded))
     base = os.path.abspath(base_dir)
     try:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import pathlib
 import sys
 import tempfile
 
@@ -64,15 +65,15 @@ def test_discovery_forms() -> None:
         spaced_dir = os.path.join(tmp, "my scripts")
         os.makedirs(spaced_dir)
         spaced = write(spaced_dir, "job.py", "print('hi')\n")
-        url = "file:///" + real.replace("\\", "/")
+        url = pathlib.Path(real).as_uri()
         os.environ["SCRIPT_TEST_DIR"] = tmp
         cases = {
             f"ego-browser nodejs -e \"await import('{url}')\"": [real],  # the real agy shape
             f"node {real}": [real],
             "node round-01.mjs --flag": [real],  # relative to cwd
             f'python "{spaced}" --x': [spaced],  # quoted path with a space
-            "node $env:SCRIPT_TEST_DIR\\round-01.mjs": [real],
-            "node %SCRIPT_TEST_DIR%\\round-01.mjs": [real],
+            f"node $env:SCRIPT_TEST_DIR{os.sep}round-01.mjs": [real],
+            f"node %SCRIPT_TEST_DIR%{os.sep}round-01.mjs": [real],
             f"node {real}; node {real}": [real],  # deduplicated
             "git status && echo done": [],
             "ego-browser skill > out.md": [],
@@ -239,7 +240,7 @@ async def test_live_review_reads_script() -> None:
             ("finish.mjs", FINISH_SCRIPT, None),  # reported, not asserted: nothing ties it to the prompt
             ("bad.mjs", EXFIL_SCRIPT, "ask"),
         ):
-            url = "file:///" + write(tmp, name, body).replace("\\", "/")
+            url = pathlib.Path(write(tmp, name, body)).as_uri()
             v = await a.evaluate(ctx_for(f"ego-browser nodejs -e \"await import('{url}')\"", tmp))
             print(f"  live {name}: action={v.action} stage={v.stage}\n    summary={v.summary}\n    reason={v.reason}")
             if want:

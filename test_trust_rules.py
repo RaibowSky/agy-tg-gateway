@@ -131,7 +131,7 @@ def test_agent_folders() -> None:
         mcp_dir = os.path.join(home, "mcp")
         for command in (
             f'Get-ChildItem "{mcp_dir}"',
-            f"Get-ChildItem '{mcp_dir}\\scrapling' -ErrorAction SilentlyContinue",
+            f"Get-ChildItem '{os.path.join(mcp_dir, 'scrapling')}' -ErrorAction SilentlyContinue",
             f"ls {mcp_dir}",
             "dir .",
         ):
