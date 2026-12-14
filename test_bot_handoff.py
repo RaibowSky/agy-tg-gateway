@@ -143,6 +143,7 @@ async def test_denied_turn_is_not_reported_as_done() -> None:
 
         async def prompt(text, images=None, timeout=600.0, mark=mark, gw=gw, real=real):
             gw._turn_denied = mark  # what the permission handler records during the turn
+            gw._denied_mark = len(gw._stream_buf) if mark else -1
             return await real(text, images, timeout)
 
         gw.acp.prompt = prompt

@@ -104,15 +104,21 @@ class SessionCompactor:
     def has_turns(self) -> bool:
         return bool(self._turns)
 
-    def last_reply(self) -> str:
-        """The agent's reply in the most recent recorded turn ("" if none)."""
-        return self._turns[-1][1] if self._turns else ""
+    # What the agent itself said last, without gateway notices or summaries. Not persisted.
+    last_agent_reply: str = ""
 
-    def record_turn(self, user_text: str, assistant_text: str, owner: str = "") -> None:
+    def last_reply(self) -> str:
+        """The agent's own words in the most recent turn ("" if none, or after a summary/reset)."""
+        return self.last_agent_reply
+
+    def record_turn(
+        self, user_text: str, assistant_text: str, owner: str = "", agent_reply: Optional[str] = None
+    ) -> None:
         u = (user_text or "").strip()[:1000]
         a = (assistant_text or "").strip()[:1500]
         if not u and not a:
             return
+        self.last_agent_reply = a if agent_reply is None else agent_reply.strip()[:1500]
         if owner:
             self.owner = owner
         self._turns.append((u, a))
@@ -125,6 +131,7 @@ class SessionCompactor:
         if not text:
             return
         self._turns.append(("[前情提要]", text))
+        self.last_agent_reply = ""  # a summary is not something the agent said
         if len(self._turns) > self.max_turns:
             self._turns = self._turns[-self.max_turns :]
         self._last_activity_ts = time.monotonic()
@@ -142,6 +149,7 @@ class SessionCompactor:
 
     def reset(self) -> None:
         self.owner = ""
+        self.last_agent_reply = ""
         self._turns.clear()
         self._last_activity_ts = None
 
