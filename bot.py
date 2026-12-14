@@ -366,6 +366,7 @@ class Gateway:
     _tg_offset: int = 0
     _needs_restart_handoff: bool = False
     _topics: Optional[list[dict[str, Any]]] = None
+    _turn_denied: str = ""  # "rejected" / "timeout" once a permission was refused in the current turn
 
     def __init__(self) -> None:
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -1309,6 +1310,7 @@ class Gateway:
             self._active_chat_id = chat_id
             self._active_user_prompt = text
             self._turn_risk_hits = 0
+            self._turn_denied = ""
             self._stream_buf = []
             self._tool_status = ""
             self._last_edit_ts = 0.0
@@ -1418,7 +1420,15 @@ class Gateway:
                 res = await self.acp.prompt(prompt_to_send, images)
                 stop_reason = (res or {}).get("stopReason", "end_turn")
                 final_text = "".join(self._stream_buf).strip()
-                if not final_text:
+                if not final_text and self._turn_denied:
+                    # agy 被拒絕後會直接結束這一輪、不說話也不重試（實測 agy 1.5.30）。
+                    # 這裡替它說清楚，免得看起來像「已完成」。
+                    final_text = (
+                        "⏰ 權限確認逾時，該動作已取消，agy 已停止這一輪。要繼續請再傳一次指示。"
+                        if self._turn_denied == "timeout"
+                        else "🛑 你拒絕了這個動作，agy 已停止這一輪，沒有改用其他方式重試。要繼續的話，直接告訴它接下來怎麼做。"
+                    )
+                elif not final_text:
                     final_text = f"（已完成，stopReason={stop_reason}）"
                 await self._send_final_text(chat_id, self._stream_msg_id, final_text)
                 self.compactor.record_turn(text, final_text, owner=getattr(self.acp, "session_id", None) or "")
@@ -1631,6 +1641,7 @@ class Gateway:
                 or "reject" in sel_id.lower()
             ):
                 self._turn_risk_hits += 1
+                self._turn_denied = "rejected"
             elif outcome == "selected" and self._turn_risk_hits > 0:
                 # 你親手放行＝你認可這個動作，不該再往熔斷累計；熔斷中放行一次也會解除熔斷
                 self._turn_risk_hits -= 1
@@ -1646,6 +1657,7 @@ class Gateway:
             return res
         except asyncio.TimeoutError:
             self._turn_risk_hits += 1
+            self._turn_denied = "timeout"
             append_audit_record(self._audit_path, {**audit_base, "outcome": "timeout"})
             await self.tg.send_message(chat_id, "⏰ 權限確認逾時，已自動取消該操作。")
             return {"outcome": "cancelled"}

@@ -135,6 +135,23 @@ async def test_pending_handoff_survives_idle() -> None:
     print("PASS: test_pending_handoff_survives_idle")
 
 
+async def test_denied_turn_is_not_reported_as_done() -> None:
+    """agy ends the turn silently after a denial; the user is told so instead of 'completed'."""
+    for mark, want in (("rejected", "你拒絕了這個動作"), ("timeout", "逾時"), ("", "已完成")):
+        gw = make_gateway(SessionCompactor(idle_minutes=0))
+        real = gw.acp.prompt
+
+        async def prompt(text, images=None, timeout=600.0, mark=mark, gw=gw, real=real):
+            gw._turn_denied = mark  # what the permission handler records during the turn
+            return await real(text, images, timeout)
+
+        gw.acp.prompt = prompt
+        await gw._handle_user_prompt(1, "建立檔案")
+        assert want in gw.tg.sent[-1], (mark, gw.tg.sent[-1])
+        assert ("已完成" in gw.tg.sent[-1]) == (mark == ""), gw.tg.sent[-1]
+    print("PASS: test_denied_turn_is_not_reported_as_done")
+
+
 async def test_kept_topics() -> None:
     """A replaced conversation is kept, can be found by keyword, and is resumed as the same agy session."""
     comp = Decider("fresh")
@@ -225,6 +242,7 @@ async def main() -> int:
     await test_pending_handoff_survives_idle()
     await test_idle_branches_without_pending()
     await test_kept_topics()
+    await test_denied_turn_is_not_reported_as_done()
     print("ALL HANDOFF TESTS PASSED")
     return 0
 
