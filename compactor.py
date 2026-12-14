@@ -104,6 +104,10 @@ class SessionCompactor:
     def has_turns(self) -> bool:
         return bool(self._turns)
 
+    def last_reply(self) -> str:
+        """The agent's reply in the most recent recorded turn ("" if none)."""
+        return self._turns[-1][1] if self._turns else ""
+
     def record_turn(self, user_text: str, assistant_text: str, owner: str = "") -> None:
         u = (user_text or "").strip()[:1000]
         a = (assistant_text or "").strip()[:1500]

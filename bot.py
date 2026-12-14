@@ -62,7 +62,8 @@ INBOX_DIR_NAME = "_inbox"
 OUTBOX_DIR_NAME = "_outbox"
 BURST_WAIT_SEC = 1.5  # 等同一批訊息到齊（相簿、留言＋轉傳）再合併成一個回合
 MAX_QUEUED_TURNS = 8  # 忙碌時最多排隊幾個回合
-MAX_USER_HISTORY = 4
+MAX_USER_HISTORY = 4  # what the reviewer sees by default
+USER_HISTORY_KEEP = 12  # what is kept, for the reviewer's wider look
 MAX_TOPICS = 10  # earlier conversations kept for /topics
 DEFAULT_BREAKER_THRESHOLD = 2
 _TRUTHY = ("1", "true", "yes", "on")
@@ -149,6 +150,27 @@ def build_card(verdict: ApprovalVerdict, facts: list[str], title: str) -> tuple[
         add("")
         add(f"<i>{esc(hint)}</i>", hint)
     return "\n".join(rich), "\n".join(plain)
+
+
+_AUTO_DENY_STAGES = ("hard_rule_block", "llm_review")
+
+
+def _pick_reject_once_option(options: list[dict[str, Any]]) -> Optional[str]:
+    """Select a one-time reject option; never a persistent one."""
+    for opt in options:
+        if str(opt.get("kind") or "").strip().lower() == "reject_once":
+            return str(opt.get("optionId") or "") or None
+    return None
+
+
+def build_auto_deny_note(action: str, reason: str) -> str:
+    """What agy is told after the auto reviewer (not the user) refused an action."""
+    return (
+        "[自動審批通知，這不是使用者的訊息] 剛才的動作被自動審批擋下，使用者沒有看到、也沒有表態。\n"
+        f"被擋下的動作：{action}\n理由：{reason}\n"
+        "請自行判斷：如果有不涉及這個問題的做法可以完成使用者原本的要求，就改用那個做法繼續；"
+        "如果沒有，就停下來向使用者說明並請他決定。"
+    )
 
 
 def _pick_allow_once_option(options: list[dict[str, Any]]) -> Optional[str]:
@@ -367,6 +389,10 @@ class Gateway:
     _needs_restart_handoff: bool = False
     _topics: Optional[list[dict[str, Any]]] = None
     _turn_denied: str = ""  # "rejected" / "timeout" once a permission was refused in the current turn
+    _auto_deny: bool = False  # AUTO_DENY / /autodeny: the reviewer may refuse on its own and tell agy why
+    _auto_deny_ok: bool = True  # False once it fired; stays False for the user's next message too
+    _last_turn_auto_denied: bool = False
+    _auto_deny_note: str = ""  # note to hand agy once the current prompt returns
 
     def __init__(self) -> None:
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -432,6 +458,7 @@ class Gateway:
             self._breaker_threshold = max(1, int(raw_breaker))
         except ValueError:
             self._breaker_threshold = DEFAULT_BREAKER_THRESHOLD
+        self._auto_deny = os.environ.get("AUTO_DENY", "false").strip().lower() in _TRUTHY
         self._tg_offset = 0
         self._pending_handoff = ""
         self._needs_restart_handoff = False
@@ -474,7 +501,7 @@ class Gateway:
             return
         hist = list(self._user_history) if isinstance(self._user_history, (list, tuple)) else []
         hist.append(item)
-        self._user_history = hist[-MAX_USER_HISTORY:]
+        self._user_history = hist[-USER_HISTORY_KEEP:]
 
     def _load_state(self) -> str:
         cwd = self.default_cwd
@@ -491,7 +518,7 @@ class Gateway:
                 cwd = os.path.abspath(saved_cwd)
             raw_hist = data.get("user_history") or []
             if isinstance(raw_hist, list):
-                self._user_history = [str(x)[:600] for x in raw_hist[-MAX_USER_HISTORY:] if str(x).strip()]
+                self._user_history = [str(x)[:600] for x in raw_hist[-USER_HISTORY_KEEP:] if str(x).strip()]
             self._pending_handoff = str(data.get("pending_handoff") or "")[:1500]
             self.compactor.import_state(data.get("compactor"))
             if self.compactor.has_turns and not self._pending_handoff:
@@ -574,7 +601,7 @@ class Gateway:
         turns = entry.get("turns") or []
         self.compactor.reset()
         self.compactor.import_state({"turns": turns, "last_activity_epoch": time.time(), "owner": str(entry["sid"])})
-        self._user_history = [str(t[0]) for t in turns if t and t[0] != "[前情提要]"][-MAX_USER_HISTORY:]
+        self._user_history = [str(t[0]) for t in turns if t and t[0] != "[前情提要]"][-USER_HISTORY_KEEP:]
         self._pending_handoff = ""
         self._needs_restart_handoff = False
         self._trusted_sigs.clear()
@@ -595,7 +622,7 @@ class Gateway:
             payload = {
                 "tg_offset": self._tg_offset,
                 "cwd": cwd_val,
-                "user_history": list(self._user_history[-MAX_USER_HISTORY:]),
+                "user_history": list(self._user_history[-USER_HISTORY_KEEP:]),
                 "pending_handoff": self._pending_handoff,
                 "topics": self._topic_list(),
                 "compactor": self.compactor.export_state(),
@@ -1077,6 +1104,7 @@ class Gateway:
                 "/status — 查看 agy 與審批閘門狀態\n"
                 "/trust — 查看本次 session 已信任的動作方向；/trust clear 清空\n"
                 "/review on|off — 開關模型自動審核（關閉後只跑本機硬規則，其餘全部問你）",
+                "/autodeny on|off — 自動審核可直接擋下動作並把理由交給 agy（預設關閉）",
             )
         elif cmd == "/new":
             if self._turn_lock.locked():
@@ -1155,6 +1183,25 @@ class Gateway:
             elif sub:
                 note = "\n這個設定在 gateway 重啟後回到 .env 的 AUTO_REVIEW。"
             await self.tg.send_message(chat_id, f"🛡️ {self.approver.status_summary()}{note}")
+        elif cmd == "/autodeny":
+            sub = arg.strip().lower()
+            if sub in ("on", "off"):
+                self._auto_deny = sub == "on"
+            elif sub:
+                await self.tg.send_message(chat_id, "用法：/autodeny on 或 /autodeny off（不帶參數顯示目前狀態）")
+                return
+            state = "開啟" if self._auto_deny else "關閉"
+            note = ""
+            if self._auto_deny and not self.approver.review_active:
+                note = "\n⚠️ 自動審核沒有在運作（/review 查看），所以目前不會自動擋下任何動作。"
+            elif sub:
+                note = "\n這個設定在 gateway 重啟後回到 .env 的 AUTO_DENY。"
+            await self.tg.send_message(
+                chat_id,
+                f"🛡️ 自動擋下：{state}\n"
+                "開啟時，硬規則攔截或複審判定要問的動作會先被擋下，理由交給 agy 自己判斷要換做法還是回頭問你；"
+                "每則訊息最多一次，之後照常跳卡片。" + note,
+            )
         elif cmd == "/compact":
             if self._turn_lock.locked():
                 await self.tg.send_message(chat_id, "⏳ 上一個任務還在執行中，請稍候或輸入 /cancel 後再壓縮。")
@@ -1311,6 +1358,10 @@ class Gateway:
             self._active_user_prompt = text
             self._turn_risk_hits = 0
             self._turn_denied = ""
+            # 上一則訊息才自動擋過的話，這一則不再自動擋：你回「照做」時要看到的是卡片，不是再被擋一次
+            self._auto_deny_ok = not self._last_turn_auto_denied
+            self._last_turn_auto_denied = False
+            self._auto_deny_note = ""
             self._stream_buf = []
             self._tool_status = ""
             self._last_edit_ts = 0.0
@@ -1418,9 +1469,17 @@ class Gateway:
 
             try:
                 res = await self.acp.prompt(prompt_to_send, images)
+                auto_denied = bool(self._auto_deny_note)
+                if auto_denied:
+                    # 自動審核擋下後 agy 會直接結束這一輪；把理由交給它，讓它自己決定換做法還是回頭問你。
+                    # 這一段裡不會再自動擋（_auto_deny_ok 已關），有疑慮的動作照常跳卡片。
+                    note, self._auto_deny_note = self._auto_deny_note, ""
+                    res = await self.acp.prompt(note)
                 stop_reason = (res or {}).get("stopReason", "end_turn")
                 final_text = "".join(self._stream_buf).strip()
-                if not final_text and self._turn_denied:
+                if not final_text and auto_denied and not self._turn_denied:
+                    final_text = "🛡️ 自動審核擋下了一個動作，agy 之後沒有再回應。要繼續的話，直接告訴它接下來怎麼做。"
+                elif not final_text and self._turn_denied:
                     # agy 被拒絕後會直接結束這一輪、不說話也不重試（實測 agy 1.5.30）。
                     # 這裡替它說清楚，免得看起來像「已完成」。
                     final_text = (
@@ -1532,6 +1591,8 @@ class Gateway:
             locations=locations if isinstance(locations, list) else [locations],
             content=content,
             user_history=list(self._user_history[-MAX_USER_HISTORY:]),
+            older_history=list(self._user_history[-USER_HISTORY_KEEP:-MAX_USER_HISTORY]),
+            prior_reply=self.compactor.last_reply(),
             circuit_breaker_tripped=(self._turn_risk_hits >= self._breaker_threshold),
         )
         verdict = await self.approver.evaluate(ctx)
@@ -1546,6 +1607,8 @@ class Gateway:
             "scores": verdict.scores,
             "circuit_breaker": ctx.circuit_breaker_tripped,
         }
+        if verdict.widened:
+            audit_base["widened"] = True
         if ctx.scripts:
             audit_base["scripts"] = [
                 {"path": r.path, "error": r.error, "truncated": r.truncated, "size": r.size} for r in ctx.scripts
@@ -1583,6 +1646,33 @@ class Gateway:
                 self._tool_status = f"🛡️ 已依你的信任設定放行（{sig}）：{title}"
                 await self._flush_stream(force=False)
                 return {"outcome": "selected", "optionId": opt_id}
+
+        # 自動擋下（預設關閉）：不問你，直接拒絕並把理由交給 agy。只在有模型寫出理由時才用，
+        # 評分模型判定高風險、熔斷、審核不可用時一律照舊問你。每則訊息最多一次。
+        if (
+            self._auto_deny
+            and self._auto_deny_ok
+            and chat_id
+            and verdict.explained
+            and verdict.stage in _AUTO_DENY_STAGES
+            and self.approver.review_active
+        ):
+            self._auto_deny_ok = False
+            self._last_turn_auto_denied = True
+            why = " ".join((verdict.hint or verdict.reason or "自動審核認為需要確認").split())[:300]
+            self._auto_deny_note = build_auto_deny_note(" ".join(title.split())[:300], why)
+            opt_id = _pick_reject_once_option(options)
+            append_audit_record(
+                self._audit_path, {**audit_base, "outcome": "auto_denied", "option_id": opt_id or "", "why": why}
+            )
+            logger.info("Auto-denied (%s): %s", verdict.stage, title)
+            await self.tg.send_message(
+                chat_id,
+                f"🛡️ 自動審核擋下了一個動作，沒有執行：{verdict.summary or title}\n"
+                f"理由：{why}\n"
+                "已把理由交給 agy，由它決定換個做法或回頭問你。要照原樣執行的話直接跟它說，下一次會跳卡片給你決定。",
+            )
+            return {"outcome": "selected", "optionId": opt_id} if opt_id else {"outcome": "cancelled"}
 
         if not chat_id:
             append_audit_record(self._audit_path, {**audit_base, "outcome": "no_chat_cancelled"})
