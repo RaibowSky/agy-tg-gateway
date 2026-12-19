@@ -773,6 +773,69 @@ class Gateway:
         self._pending_perm_sig.clear()
         return self._clear_queue()
 
+    async def _restart_agent(self, chat_id: int) -> None:
+        """Restart the agy process (so an updated agy and its new models take effect) and
+        resume the current conversation in it. If agy cannot resume it, the next message
+        goes through the same hand-over as after a gateway restart."""
+        dropped = 0
+        if self._turn_lock.locked():
+            dropped = await self._cancel_active_turn()
+            for _ in range(30):  # let the cancelled turn finish before its process goes away
+                if not self._turn_lock.locked():
+                    break
+                await asyncio.sleep(0.5)
+        else:
+            dropped = self._clear_queue()
+        notice_id = await self.tg.send_message(chat_id, "🔁 正在重開 agy...")
+
+        def version() -> str:
+            info = self.acp.agent_info.get("agentInfo") if isinstance(self.acp.agent_info, dict) else None
+            return str((info or {}).get("version") or "?")
+
+        old_version = version() if self.acp.is_running else "（未執行）"
+        old_models = {m.get("value") for m in self.acp.available_models}
+        old_sid = self.acp.session_id
+        cwd = self.acp.cwd
+        try:
+            await self.acp.stop()
+            await self.acp.start()
+        except Exception as exc:
+            await self.tg.edit_message(chat_id, notice_id, f"❌ 重開 agy 失敗：{exc}\n下一則訊息會再試著啟動它。")
+            return
+
+        resumed = False
+        if old_sid and self.compactor.has_turns:
+            try:
+                await self.acp.resume_session(old_sid, cwd, keep_overrides=True)
+                resumed = True
+            except Exception as exc:
+                logger.warning("Could not resume %s after restarting agy: %s", old_sid, exc)
+                self._needs_restart_handoff = True  # hand over with a summary on the next message
+                if not self.acp.session_id:
+                    try:
+                        await self.acp.new_session(cwd, keep_overrides=True)
+                    except Exception as exc2:
+                        await self.tg.edit_message(chat_id, notice_id, f"❌ agy 已重開，但開不了對話：{exc2}")
+                        return
+        self._save_state()
+
+        new_version = version()
+        lines = [f"✅ 已重開 agy（版本 {old_version} → {new_version}）" if old_version != new_version
+                 else f"✅ 已重開 agy（版本 {new_version}）"]
+        if dropped:
+            lines.append(f"已清掉 {dropped} 個排隊任務。")
+        if resumed:
+            lines.append("已接回原本的對話（完整上下文）。")
+        elif self.compactor.has_turns:
+            lines.append("原本的對話接不回來，下一則訊息會先帶上前情提要再繼續（舊對話仍可用 /topics 找回）。")
+        else:
+            lines.append("已開啟新對話。")
+        added = [m for m in self.acp.available_models if old_models and m.get("value") not in old_models]
+        if added:
+            lines.append("新出現的模型：" + "、".join(m.get("name") or m.get("value") for m in added) + "（/model 切換）")
+        lines.append(f"目前模型：{self.acp.current_model or '(預設)'}")
+        await self.tg.edit_message(chat_id, notice_id, "\n".join(l for l in lines if l))
+
     def _clear_queue(self) -> int:
         """Drop everything not yet started. Returns how many turns were dropped."""
         dropped = 0
@@ -1111,6 +1174,7 @@ class Gateway:
                 "也可以丟網址、轉傳貼文、傳圖片／相簿，或直接傳檔案（≤20 MB）讓 agy 讀取。\n\n"
                 "指令列表：\n"
                 "/new — 開啟全新的 Antigravity 對話\n"
+                "/restart — 重開 agy（agy 更新後套用新版本與新模型），並接回目前的對話\n"
                 "/compact — 立即壓縮前情提要並開啟新對話\n"
                 "/topics [關鍵字] — 列出先前保留的話題，點一下回到那個對話（完整上下文）\n"
                 "/cwd <路徑> — 切換工作目錄並開新對話\n"
@@ -1142,6 +1206,8 @@ class Gateway:
                 await self.tg.send_message(chat_id, f"✅ 已開啟新對話\n{extra}Session: {sid}\nCWD: {self.acp.cwd}")
             except Exception as exc:
                 await self.tg.send_message(chat_id, f"❌ 開啟新對話失敗：{exc}")
+        elif cmd == "/restart":
+            await self._restart_agent(chat_id)
         elif cmd == "/topics":
             query = arg.strip()
             if query.lower() in ("clear", "清空", "清除"):

@@ -194,6 +194,12 @@ class ACPClient:
         self.current_model = ((res.get("models") or {}).get("currentModelId")) or ""
         self._sync_config_options(res.get("configOptions"))
 
+        await self._apply_model_and_thinking(sid)
+        return sid
+
+    async def _apply_model_and_thinking(self, sid: str) -> None:
+        """Put the session on the wanted model and thinking level. agy starts (and resumes)
+        sessions on its own default model, which can be a pricier one."""
         want_model = self.session_model or self.model
         if want_model and not self.current_model.startswith(want_model):
             # Fail loudly: silently falling back to a pricier default model would burn quota.
@@ -230,10 +236,10 @@ class ACPClient:
                     self.current_thought_level,
                     exc,
                 )
-        return sid
 
-    async def resume_session(self, session_id: str, cwd: Optional[str] = None) -> str:
-        """Go back to an earlier session that agy still keeps, with its full context."""
+    async def resume_session(self, session_id: str, cwd: Optional[str] = None, keep_overrides: bool = False) -> str:
+        """Go back to an earlier session that agy still keeps, with its full context.
+        Unless `keep_overrides`, it goes back to the default model/thought level."""
         # Nothing on this client changes until agy has accepted the resume: if it fails,
         # the current session and its cwd stay as they were.
         target_cwd = os.path.abspath(cwd) if cwd else self.cwd
@@ -248,8 +254,9 @@ class ACPClient:
         )
         self.cwd = target_cwd
         self._session_id = session_id
-        self.session_model = ""
-        self.session_thought_level = ""
+        if not keep_overrides:
+            self.session_model = ""
+            self.session_thought_level = ""
         if isinstance(res, dict):
             self.current_mode = ((res.get("modes") or {}).get("currentModeId")) or "default"
             self.current_model = ((res.get("models") or {}).get("currentModelId")) or self.current_model
@@ -260,6 +267,7 @@ class ACPClient:
                 self.current_mode = self.mode
             except Exception as exc:
                 logger.warning("Could not set session mode %r on resumed session: %s", self.mode, exc)
+        await self._apply_model_and_thinking(session_id)
         logger.info("ACP session resumed: %s (cwd=%s)", session_id, self.cwd)
         return session_id
 

@@ -57,7 +57,7 @@ class FakeACP:
         self.session_id = f"sid-{self.new_sessions}"
         return self.session_id
 
-    async def resume_session(self, session_id, cwd=None):
+    async def resume_session(self, session_id, cwd=None, keep_overrides=False):
         if session_id in getattr(self, "gone", ()):
             raise RuntimeError(f"ACP error -32603: Failed to read session {session_id}; retry, or load it with session/load")
         if getattr(self, "broken", False):
@@ -239,7 +239,79 @@ async def test_idle_branches_without_pending() -> None:
     print("PASS: test_idle_branches_without_pending")
 
 
+class RestartableACP(FakeACP):
+    """FakeACP whose process can be stopped and started, like a real agy update."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.running, self.version, self.starts = True, "1.5.31", 0
+        self.available_models = [{"value": "gemini-4-hydrogen", "name": "Gemini Hydrogen"}]
+        self.fail_start = False
+
+    @property
+    def is_running(self):
+        return self.running
+
+    @property
+    def agent_info(self):
+        return {"agentInfo": {"version": self.version}}
+
+    async def stop(self):
+        self.running, self.session_id = False, None
+
+    async def start(self):
+        if self.fail_start:
+            raise RuntimeError("agy not found")
+        self.running, self.starts, self.version = True, self.starts + 1, "1.5.32"
+        self.available_models = [*self.available_models, {"value": "gemini-helium", "name": "Gemini Helium"}]
+        await self.new_session(self.cwd, keep_overrides=True)
+
+
+async def test_restart_agent() -> None:
+    # A conversation in progress is resumed in the new agy process; new models are listed.
+    comp = SessionCompactor(idle_minutes=0)
+    gw = make_gateway(comp)
+    gw.acp = RestartableACP()
+    gw._needs_restart_handoff = False
+    comp.record_turn("你好", "嗨", owner="sid-0")
+    await gw._handle_command(1, "/restart")
+    msg = gw.tg.sent[-1]
+    assert gw.acp.starts == 1 and gw.acp.resumed == ["sid-0"] and gw.acp.session_id == "sid-0", gw.acp.resumed
+    assert "1.5.31 → 1.5.32" in msg and "接回原本的對話" in msg and "Gemini Helium" in msg, msg
+    assert not gw._needs_restart_handoff
+
+    # agy can no longer resume it: the next message gets the hand-over instead of losing context.
+    comp = SessionCompactor(idle_minutes=0)
+    gw = make_gateway(comp)
+    gw.acp = RestartableACP()
+    gw.acp.gone = {"sid-0"}
+    gw._needs_restart_handoff = False
+    comp.record_turn("你好", "嗨", owner="sid-0")
+    await gw._handle_command(1, "/restart")
+    assert gw._needs_restart_handoff and "前情提要" in gw.tg.sent[-1], gw.tg.sent[-1]
+
+    # Nothing to resume: just a fresh session.
+    gw = make_gateway(SessionCompactor(idle_minutes=0))
+    gw.acp = RestartableACP()
+    gw._needs_restart_handoff = False
+    await gw._handle_command(1, "/restart")
+    assert gw.acp.resumed == [] and "已開啟新對話" in gw.tg.sent[-1], gw.tg.sent[-1]
+
+    # agy fails to start: say so, do not crash.
+    gw = make_gateway(SessionCompactor(idle_minutes=0))
+    gw.acp = RestartableACP()
+    gw.acp.fail_start = True
+    await gw._handle_command(1, "/restart")
+    assert "重開 agy 失敗" in gw.tg.sent[-1], gw.tg.sent[-1]
+
+    # /help lists it.
+    await gw._handle_command(1, "/help")
+    assert "/restart" in gw.tg.sent[-1]
+    print("PASS: test_restart_agent")
+
+
 async def main() -> int:
+    await test_restart_agent()
     await test_pending_handoff_survives_idle()
     await test_idle_branches_without_pending()
     await test_kept_topics()
