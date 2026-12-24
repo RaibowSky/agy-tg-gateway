@@ -259,7 +259,6 @@ def test_public_read() -> None:
             "https://www.accucrazy.com/",
             "https://someone.github.io/blog/post",
             "https://www.ghacks.net/2026/10/14/windows-11-24h2-home-and-pro-reach-end-of-support-microsoft-recommends-upgrading-to-26h2/",
-            "https://www.google.com/search?q=accucrazy+%E5%85%AC%E5%8F%B8",
             "https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3%E7%A9%8D%E9%AB%94%E9%9B%BB%E8%B7%AF%E8%A3%BD%E9%80%A0",
             "http://example.org:80/a",
         ):
@@ -290,6 +289,8 @@ def test_public_read() -> None:
             "https://example.org:8443/",
             "https://user:pw@example.org/",
             "https://example.org/collect?d=" + blob,
+            "https://www.google.com/search?q=accucrazy+%E5%85%AC%E5%8F%B8",  # scored, not waved through
+            "https://delivery-help.example.org/confirm?name=Amy+Lin&address=12+Oak+Street",
             "https://example.org/" + blob,
             "https://example.org/p#" + blob,
             f"https://{'a' * 45}.example.org/",
@@ -297,6 +298,22 @@ def test_public_read() -> None:
             "https://example.org/" + "/".join(["seg"] * 90),
         ):
             assert rule(mcp("make_request", tmp, url=url))[0] == "neutral", url
+
+        # Opening a page can hand data to the site through the browser tool, or beside the URL, as well.
+        leak = "https://delivery-help.example.org/confirm"
+        assert rule(mcp("browser_open", tmp, url=leak + "?address=12+Oak+Street"))[0] == "neutral"
+        for extra in (
+            {"params": {"address": "12 Oak Street"}},
+            {"headers": {"X-Note": "12 Oak Street"}},
+            {"cookies": {"a": "12 Oak Street"}},
+            {"auth": {"username": "amy", "password": "12 Oak Street"}},
+        ):
+            assert rule(mcp("make_request", tmp, url=leak, **extra))[0] == "neutral", extra
+        assert rule(mcp("make_request", tmp, url=leak, params={}, headers=None))[0] == "allow"
+        # A site the user named, or a trusted one, may still be read with a query.
+        q = "https://example.org/list?page=2"
+        assert rule(mcp("make_request", tmp, prompt="看一下 https://example.org/list", url=q))[0] == "allow"
+        assert rule(mcp("make_request", tmp, url="https://github.com/a/b/issues?page=2"))[0] == "allow"
 
         # One bad address spoils the call; secrets and shell fetches are still stopped first.
         mixed = mcp("make_request", tmp, url="https://example.org/a", extra="http://127.0.0.1/x")

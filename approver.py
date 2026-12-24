@@ -147,6 +147,8 @@ _READ_ONLY_FETCH_MCP_TOOLS = frozenset(
 )
 
 _GET_ONLY_MCP_TOOLS = frozenset({"make_request", "session_make_request"})
+# Arguments that send data along with a read, on top of whatever is in the URL.
+_REQUEST_DATA_ARGS = ("params", "headers", "extra_headers", "cookies", "auth")
 
 _PATH_KEYS = frozenset(
     {
@@ -300,15 +302,15 @@ def extract_domains(urls: list[str]) -> set[str]:
 _PRIVATE_HOST_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".intranet", ".test")
 _BLOB_RE = re.compile(r"[A-Za-z0-9+=_]{48,}")
 MAX_PUBLIC_URL_CHARS = 300
-MAX_PUBLIC_QUERY_CHARS = 120
 
 
 def is_plain_public_url(url: str) -> bool:
     """True for an ordinary public web address that cannot carry much data out in the URL itself.
 
     Used to let read-only page fetches through without a question. Rejects anything that is not a
-    plain http(s) address of a named public host, and anything long or blob-like enough to smuggle
-    file contents or keys in the path or query string.
+    plain http(s) address of a named public host, anything with a query string (opening
+    `site/confirm?address=...` hands the address to that site, however short it is), and anything
+    long or blob-like enough to smuggle file contents or keys in the path.
     """
     if not url or len(url) > MAX_PUBLIC_URL_CHARS:
         return False
@@ -328,11 +330,11 @@ def is_plain_public_url(url: str) -> bool:
         return False  # IP literals
     if host.endswith(_PRIVATE_HOST_SUFFIXES):
         return False
-    if len(parsed.query) > MAX_PUBLIC_QUERY_CHARS:
+    if parsed.query:
         return False
     # Hyphenated article slugs and percent-encoded non-Latin titles are normal; an unbroken run of
     # 48+ key-like characters is not.
-    if any(_BLOB_RE.search(unquote(part)) for part in (parsed.path, parsed.query, parsed.fragment)):
+    if any(_BLOB_RE.search(unquote(part)) for part in (parsed.path, parsed.fragment)):
         return False
     if any(len(label) > 40 for label in host.split(".")):
         return False  # data hidden in a subdomain
@@ -1171,6 +1173,10 @@ class PermissionApprover:
 
         def public_read_ok() -> bool:
             if not self.allow_public_read:
+                return False
+            # A GET can also carry data beside the URL.
+            args = tool_args(ctx.raw_input)
+            if any(_arg(args, k) not in (None, "", {}, []) for k in _REQUEST_DATA_ARGS):
                 return False
             urls = extract_urls([ctx.raw_input, ctx.locations, ctx.title])
             return bool(urls) and all(is_plain_public_url(u) for u in urls)
