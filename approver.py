@@ -25,6 +25,7 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 
+from file_guard import SENSITIVE_PATH_TOKENS, contains_sensitive_path, is_control_file
 from llm import LLMConfig, decide, generate_text
 
 logger = logging.getLogger("agy.approver")
@@ -64,31 +65,6 @@ _REVIEW_SCHEMA = {
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>)\]}]+", re.IGNORECASE)
 _FENCE_JSON_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.S | re.I)
-
-_SENSITIVE_PATH_TOKENS = (
-    ".env",
-    "gemini.md",
-    "claude.md",
-    "mcp_config",
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    "id_rsa",
-    "id_ed25519",
-    "id_ecdsa",
-    "credentials.json",
-    "token.json",
-    ".git/config",
-    ".git-credentials",
-    ".npmrc",
-    ".pypirc",
-    ".netrc",
-    ".kube/",
-    ".docker/config.json",
-)
-# Key and certificate files, matched as a file name ending (so `event.keys` or `a.keyboard` do not hit).
-# Checked on paths and commands only, not inside script text, where `obj.key` is ordinary code.
-_SENSITIVE_FILE_RE = re.compile(r"[\w-]\.(pem|key|p12|pfx|kdbx)(?![\w.])", re.IGNORECASE)
 
 _DANGEROUS_CMD_TOKENS = (
     "rm -rf",
@@ -622,7 +598,7 @@ def collect_scripts(ctx: ApprovalContext) -> list[ScriptRef]:
                 break
             ref = ScriptRef(path=full)
             try:
-                if _contains_sensitive_path(full):
+                if contains_sensitive_path(full):
                     ref.error = "位於敏感路徑，未讀取"
                 elif not os.path.isfile(full):
                     ref.error = _MISSING_SCRIPT
@@ -674,7 +650,7 @@ def script_can_reach_out(text: str) -> bool:
 
 def _script_sensitive_hit(text: str) -> Optional[str]:
     lowered = text.lower().replace("\\", "/")
-    for token in _SENSITIVE_PATH_TOKENS:
+    for token in SENSITIVE_PATH_TOKENS:
         if token == ".env":
             if _SCRIPT_ENV_FILE_RE.search(text):  # `process.env` / `os.environ` are not the .env file
                 return token
@@ -957,23 +933,6 @@ def _parse_json_lenient(text: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def _contains_sensitive_path(text: str) -> Optional[str]:
-    lowered = text.lower().replace("\\", "/")
-    for token in _SENSITIVE_PATH_TOKENS:
-        if token not in lowered:
-            continue
-        if token == ".env":
-            # Allow explicitly referencing .env.example while catching .env or .env.local/.env.prod
-            cleaned = lowered.replace(".env.example", "")
-            if ".env" not in cleaned:
-                continue
-        return token
-    key_file = _SENSITIVE_FILE_RE.search(text)
-    if key_file:
-        return "." + key_file.group(1).lower()
-    return None
-
-
 class PermissionApprover:
     """Hard rules plus an optional model-based auto review, with Fail-Closed fallback."""
 
@@ -1094,7 +1053,7 @@ class PermissionApprover:
 
         # 1. Force Ask: sensitive files/paths
         for item in paths + [ctx.title] + _walk_strings(ctx.raw_input):
-            hit = _contains_sensitive_path(item)
+            hit = contains_sensitive_path(item)
             if hit:
                 return "block", f"操作觸及敏感檔案或設定（{hit}）。"
 
@@ -1123,6 +1082,8 @@ class PermissionApprover:
             for p in paths:
                 if not _is_within_cwd(p, ctx.cwd) and not is_agent_scratch(p, self.agent_home, ctx.cwd):
                     return "block", f"嘗試變更工作目錄外的路徑（{p}）。"
+                if is_control_file(p, ctx.cwd):
+                    return "block", f"嘗試變更 agy 或 git 的設定（{p}）。"
             # 3a. Safe Fast-Allow: throwaway files in the agent's own scratch folder (running them is reviewed separately)
             if kind_lower in ("edit", "write") and paths and all(
                 is_agent_scratch(p, self.agent_home, ctx.cwd) for p in paths

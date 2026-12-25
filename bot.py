@@ -24,12 +24,12 @@ from typing import Any, Optional
 import httpx
 from dotenv import load_dotenv
 
+import file_guard
 from acp_client import ACPClient
 from approver import (
     DEFAULT_TRUSTED_READ_DOMAINS,
     ApprovalContext,
     PermissionApprover,
-    _contains_sensitive_path,
     REVIEW_OFF_REASON,
     ApprovalVerdict,
     action_signature,
@@ -39,6 +39,7 @@ from approver import (
     build_facts,
 )
 from compactor import SessionCompactor
+from file_guard import contains_sensitive_path
 from llm import LLMConfig
 from tg_format import md_to_html, split_markdown
 
@@ -672,6 +673,12 @@ class Gateway:
             logger.warning("Initial agy acp start failed (will retry on first message): %s", exc)
 
         self._worker_task = asyncio.create_task(self._turn_worker(), name="turn-worker")
+        guard = await self._check_file_guard()
+        for user_id in self.allowed_users if guard else ():
+            try:
+                await self.tg.send_message(user_id, guard)
+            except Exception as exc:
+                logger.warning("Could not deliver the file guard warning: %s", type(exc).__name__)
         offset = self._tg_offset
         try:
             while True:
@@ -774,6 +781,42 @@ class Gateway:
             finally:
                 self._busy = False
 
+    @cached_property
+    def _file_calls(self) -> dict[str, dict[str, Any]]:
+        """This turn's file tool calls by id: the paths they touch and whether agy asked first."""
+        return {}
+
+    def _watch_file_call(self, call: dict[str, Any], asked: bool = False) -> str:
+        """Follow agy's own file tools. Returns a problem when one finished that should have asked."""
+        call_id = str(call.get("toolCallId") or "").rsplit(":", 1)[-1]  # a subagent's id has a prefix
+        if not call_id:
+            return ""
+        seen = self._file_calls.setdefault(call_id, {"asked": False, "kind": "", "paths": set()})
+        seen["asked"] = seen["asked"] or asked
+        seen["kind"] = str(call.get("kind") or "") or seen["kind"]
+        for loc in call.get("locations") or []:
+            if isinstance(loc, dict) and loc.get("path"):
+                seen["paths"].add(str(loc["path"]))
+        if call.get("status") != "completed" or seen["asked"] or seen["kind"] not in ("read", "edit", "delete", "move"):
+            return ""
+        cwd = self.acp.cwd
+        for path in seen["paths"]:
+            why = file_guard.path_problem(path, [cwd], cwd, write=seen["kind"] != "read")
+            if why:
+                return f"{path}（{why}）"
+        return ""
+
+    async def _check_file_guard(self) -> str:
+        """'' when the file guard works, else a line to show the user."""
+        problem = await asyncio.to_thread(file_guard.check)
+        if not problem:
+            return ""
+        logger.warning("File guard is not active: %s", problem)
+        return (
+            f"⚠️ 檔案防護{problem}：agy 用內建工具讀寫工作目錄外的檔案或 .env 時，不會來問你。\n"
+            "在 Gateway 資料夾執行 python file_guard.py --install，再用 /restart 重開 agy。"
+        )
+
     def _expire_permissions(self) -> None:
         if not getattr(self, "_pending_perms", None):
             return
@@ -867,6 +910,8 @@ class Gateway:
         if added:
             lines.append("新出現的模型：" + "、".join(m.get("name") or m.get("value") for m in added) + "（/model 切換）")
         lines.append(f"目前模型：{self.acp.current_model or '(預設)'}")
+        self._guard_warned = False
+        lines.append(await self._check_file_guard())
         await self.tg.edit_message(chat_id, notice_id, "\n".join(l for l in lines if l))
 
     def _clear_queue(self) -> int:
@@ -967,7 +1012,7 @@ class Gateway:
         if not inside or os.path.normcase(real_path) == os.path.normcase(cwd_real):
             return None, "只能傳送工作目錄內的檔案"
 
-        if _contains_sensitive_path(req) or _contains_sensitive_path(real_path):
+        if contains_sensitive_path(req) or contains_sensitive_path(real_path):
             return None, "基於安全原則，禁止傳送敏感檔案或設定檔"
 
         if not os.path.isfile(real_path):
@@ -1044,7 +1089,7 @@ class Gateway:
                 return
             items = []
             for name in sorted(os.listdir(base)):
-                if name.startswith(".") or _contains_sensitive_path(name):
+                if name.startswith(".") or contains_sensitive_path(name):
                     continue
                 full = os.path.join(base, name)
                 if os.path.isfile(full) and not os.path.islink(full):
@@ -1383,6 +1428,7 @@ class Gateway:
             extra = f"，並清掉 {dropped} 個排隊中的任務" if dropped else ""
             await self.tg.send_message(chat_id, f"🛑 已送出中斷指令 (session/cancel){extra}")
         elif cmd == "/status":
+            guard = await self._check_file_guard()
             model_line = self.acp.current_model or "(預設)"
             if self.acp.current_thought_level:
                 model_line += f"（思考深度：{self.acp.current_thought_level}）"
@@ -1397,7 +1443,8 @@ class Gateway:
                 f"• 模式：{self.acp.current_mode}\n"
                 f"• 模型：{model_line}\n"
                 f"• 對話保鮮：{self.compactor.status_summary()}\n"
-                f"• 審批閘門：{self.approver.status_summary()}",
+                f"• 審批閘門：{self.approver.status_summary()}\n"
+                f"• 檔案防護：{'⚠️ 未生效' if guard else '🟢 已生效'}" + (f"\n\n{guard}" if guard else ""),
             )
         elif cmd == "/model":
             if self._turn_lock.locked():
@@ -1614,6 +1661,7 @@ class Gateway:
             self._denied_mark = -1
             self._turn_cancelled = False
             self._stream_buf = []
+            self._file_calls.clear()
             self._tool_status = ""
             self._last_edit_ts = 0.0
 
@@ -1751,6 +1799,18 @@ class Gateway:
             title = update.get("title") or update.get("name") or "工具執行中"
             status = update.get("status") or ""
             self._tool_status = f"🔧 {title}" + (f" ({status})" if status else "")
+            unasked = self._watch_file_call(update)
+            if unasked and not getattr(self, "_guard_warned", False):
+                self._guard_warned = True
+                logger.warning("agy touched a file without asking; the file guard did not run")
+                append_audit_record(
+                    self._audit_path,
+                    {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "title": unasked, "outcome": "file_guard_missed"},
+                )
+                await self.tg.send_message(
+                    self._active_chat_id,
+                    f"⚠️ agy 沒有先問你就動了這個檔案：{unasked}\n檔案防護沒有生效，請用 /status 檢查。",
+                )
             await self._flush_stream(force=False)
 
     async def _flush_stream(self, force: bool = False) -> None:
@@ -1795,6 +1855,7 @@ class Gateway:
         turn_seq = self._turn_seq
         if self._turn_cancelled or not chat_id:
             return {"outcome": "cancelled"}
+        self._watch_file_call(params.get("toolCall") or {}, asked=True)
         result = await self._review_permission(params, chat_id, turn_seq)
         if turn_seq != self._turn_seq or self._turn_cancelled:
             return {"outcome": "cancelled"}

@@ -109,18 +109,19 @@ def test_command_bypass_forms() -> None:
 
 def test_sensitive_names() -> None:
     """Key files and credential stores are caught; ordinary code and names are not."""
-    from approver import _contains_sensitive_path, _script_sensitive_hit
+    from approver import _script_sensitive_hit
+    from file_guard import contains_sensitive_path
 
     for text in (
         "C:/proj/server.pem", "certs\\tls.key", "cat ~/backup.p12", "open vault.kdbx",
         "repo/.git/config", "repo\\.git\\config", "~/.npmrc", "/home/u/.netrc", "~/.kube/config", "~/.ssh/id_ecdsa",
     ):
-        assert _contains_sensitive_path(text), text
+        assert contains_sensitive_path(text), text
     for text in (
         "node -e \"console.log(Object.keys(o))\"", "python keyboard.py", "open notes.keynote", "git config --list",
         "src/monkey.py", "README.md",
     ):
-        assert not _contains_sensitive_path(text), text
+        assert not contains_sensitive_path(text), text
     # Inside script text only the named stores count; `event.key` is ordinary code.
     assert not _script_sensitive_hit("if (event.key === 'Enter') submit()")
     assert _script_sensitive_hit("open('/home/u/.netrc').read()") == ".netrc"
