@@ -103,6 +103,13 @@ _DANGEROUS_CMD_TOKENS = (
     "start-bitstransfer",
     "net.webclient",
 )
+# The ones above that reach the network rather than change this computer.
+_NETWORK_CMD_TOKENS = frozenset({"invoke-webrequest", "invoke-restmethod", "start-bitstransfer", "net.webclient"})
+
+
+def _network_reason(name: str) -> str:
+    return f"指令會連網（{name}），可能只是讀取，也可能送出資料。"
+
 
 # Network/transfer commands, matched as a command word so `curl.exe`, `curl`, `C:\\x\\curl.exe` all hit
 # while a URL such as https://curl.se/ does not.
@@ -249,7 +256,7 @@ class ApprovalVerdict:
     raw_brief: str = ""
     scores: dict[str, dict[str, float]] = field(default_factory=dict)
     hint: str = ""  # what a hard rule or the scoring model said, kept apart from the reviewer's own words
-    explained: bool = True  # False when no model wrote summary/reason (review off or unavailable)
+    explained: bool = True  # False for a local card (rule, manual review, unavailable model)
     widened: bool = False  # True when the reviewer asked for, and got, the wider context
 
 
@@ -993,7 +1000,7 @@ class PermissionApprover:
             os.path.abspath(os.path.expanduser(agent_home)) if agent_home
             else "" if agent_home == "" else os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
         )
-        # Key and models for layers 1 and 2. No key = no model is ever called.
+        # A configured provider is required for model-based review.
         self.llm = llm or LLMConfig()
         # The switch for the model-based auto review (layers 1 and 2). Off by default; can be flipped at runtime.
         self.auto_review = bool(auto_review)
@@ -1028,18 +1035,15 @@ class PermissionApprover:
         # Layer 0: Deterministic hard rules
         hard_status, hard_reason = self._check_hard_rules(ctx)
 
-        if ctx.circuit_breaker_tripped:
-            hint = (
-                hard_reason
-                if hard_status == "block"
-                else "本回合已連續多次觸發高風險攔截或被拒絕，已啟動安全熔斷：暫停自動放行，強制改由人工確認。"
-            )
-            return await self._evaluate_review(
-                ctx,
-                explain_only=True,
-                risk_hint=hint,
-                ask_stage="circuit_breaker",
-            )
+        # A blocked tool call (including its script and arguments) stays local even
+        # with auto-review on. The breaker also takes precedence over a local allow.
+        if ctx.circuit_breaker_tripped or hard_status == "block":
+            hint = hard_reason if hard_status == "block" else ""
+            stage = "hard_rule_block"
+            if ctx.circuit_breaker_tripped:
+                stage = "circuit_breaker"
+                hint += "本回合已啟動安全熔斷，暫停自動放行，請手動確認。"
+            return self._fallback_verdict(ctx, build_raw_brief(ctx), hint, stage)
 
         if hard_status == "allow":
             return ApprovalVerdict(
@@ -1049,16 +1053,12 @@ class PermissionApprover:
                 reason=hard_reason,
                 raw_brief=build_raw_brief(ctx),
             )
-        if hard_status == "block":
-            return await self._evaluate_review(
-                ctx,
-                explain_only=True,
-                risk_hint=hard_reason,
-                ask_stage="hard_rule_block",
-            )
 
         # Layer 1: Google Gemini Decisions API
         l1_outcome, l1_hint, scores = await self._evaluate_decision(ctx)
+        if l1_outcome == "unavailable":
+            # "fallback" cannot be answered by a trust rule or auto-deny.
+            return self._fallback_verdict(ctx, build_raw_brief(ctx), l1_hint, "fallback")
         if l1_outcome == "allow":
             return ApprovalVerdict(
                 action="allow_once",
@@ -1096,31 +1096,33 @@ class PermissionApprover:
         for item in paths + [ctx.title] + _walk_strings(ctx.raw_input):
             hit = _contains_sensitive_path(item)
             if hit:
-                return "block", f"操作觸及敏感檔案或設定（{hit}），強制改由人工確認。"
+                return "block", f"操作觸及敏感檔案或設定（{hit}）。"
 
         # 2. Force Ask: dangerous or shell-exfiltration commands
         cmd_texts = " ".join(_walk_strings(ctx.raw_input) + [ctx.title]).lower()
         for tok in _DANGEROUS_CMD_TOKENS:
             if tok in cmd_texts:
-                return "block", f"指令包含高風險或網路傳輸關鍵字（{tok.strip()}），強制改由人工確認。"
+                return "block", (
+                    _network_reason(tok) if tok in _NETWORK_CMD_TOKENS else f"指令包含高風險關鍵字（{tok.strip()}）。"
+                )
         for text in _walk_strings(ctx.raw_input) + [ctx.title]:
             net = _NETWORK_CMD_RE.search(text)
             if net:
-                return "block", f"指令包含高風險或網路傳輸關鍵字（{net.group(1).lower()}），強制改由人工確認。"
+                return "block", _network_reason(net.group(1).lower())
             ev = _EVAL_CMD_RE.search(text)
             if ev:
-                return "block", f"指令會把字串當成程式執行（{ev.group(1).lower()}），強制改由人工確認。"
+                return "block", f"指令會把字串當成程式執行（{ev.group(1).lower()}）。"
             if _ENCODED_PS_RE.search(text):
-                return "block", "指令使用編碼過的 PowerShell 內容（-EncodedCommand），看不出實際要做什麼，強制改由人工確認。"
+                return "block", "指令使用編碼過的 PowerShell 內容（-EncodedCommand），看不出實際要做什麼。"
             if _RECURSIVE_DELETE_RE.search(text):
-                return "block", "指令會遞迴刪除資料夾內容，強制改由人工確認。"
+                return "block", "指令會遞迴刪除資料夾內容。"
 
         # 3. Force Ask: mutating operations outside workspace CWD
         kind_lower = (ctx.kind or "").strip().lower()
         if kind_lower in _MUTATING_KINDS:
             for p in paths:
                 if not _is_within_cwd(p, ctx.cwd) and not is_agent_scratch(p, self.agent_home, ctx.cwd):
-                    return "block", f"嘗試變更工作目錄外的路徑（{p}），強制改由人工確認。"
+                    return "block", f"嘗試變更工作目錄外的路徑（{p}）。"
             # 3a. Safe Fast-Allow: throwaway files in the agent's own scratch folder (running them is reviewed separately)
             if kind_lower in ("edit", "write") and paths and all(
                 is_agent_scratch(p, self.agent_home, ctx.cwd) for p in paths
@@ -1132,19 +1134,19 @@ class PermissionApprover:
         for ref in collect_scripts(ctx):
             name = os.path.basename(ref.path)
             if ref.truncated:
-                return "block", f"要執行的腳本（{name}）太長，審查只看得到開頭，強制改由人工確認。"
+                return "block", f"要執行的腳本（{name}）太長，審查只看得到開頭。"
             if ref.error == _MISSING_SCRIPT:
                 continue  # often an output file name; the reviewer is told the content is unavailable
             if ref.error:
-                return "block", f"要執行的腳本（{name}）無法審查：{ref.error}，強制改由人工確認。"
+                return "block", f"要執行的腳本（{name}）無法審查：{ref.error}。"
             hit = _script_sensitive_hit(ref.text)
             if hit:
-                return "block", f"要執行的腳本（{name}）內容提到敏感檔案或設定（{hit}），強制改由人工確認。"
+                return "block", f"要執行的腳本（{name}）內容提到敏感檔案或設定（{hit}）。"
             if not script_can_reach_out(ref.text):
                 continue  # it cannot connect anywhere: addresses in it are only text it parses
             for domain in sorted(extract_domains(extract_urls(ref.text))):
                 if not _domain_matches_allowed(domain, script_prompt_domains):
-                    return "block", f"要執行的腳本（{name}）會連向你的訊息裡沒有的網域（{domain}），強制改由人工確認。"
+                    return "block", f"要執行的腳本（{name}）會連向你的訊息裡沒有的網域（{domain}）。"
 
         # 4. Safe Fast-Allow: explicit MCP safe tool whitelist
         tool_name = ""
@@ -1231,7 +1233,7 @@ class PermissionApprover:
     async def _evaluate_decision(
         self, ctx: ApprovalContext
     ) -> tuple[str, str, dict[str, dict[str, float]]]:
-        """Return ('allow' | 'block' | 'gray', hint, scores)."""
+        """Return ('allow' | 'block' | 'gray' | 'unavailable', hint, scores)."""
         if not self.decision_active:
             return "gray", "", {}
 
@@ -1274,8 +1276,8 @@ class PermissionApprover:
 
             return "gray", "", scores
         except Exception as exc:
-            logger.warning("Decision layer failed (%s: %s); degrading to Layer 2", type(exc).__name__, str(exc)[:200])
-            return "gray", "", {}
+            logger.warning("Decision layer failed (%s); manual confirmation required", type(exc).__name__)
+            return "unavailable", "評分模型未能提供有效結果，請手動確認。", {}
 
     async def _evaluate_review(
         self,
@@ -1333,8 +1335,7 @@ class PermissionApprover:
 
             decision = str(parsed.get("decision") or "ask").strip().lower()
             # One wider look, only when the reviewer gave a proper "ask" and says the user's intent is
-            # what it is missing. Never for explain_only: there a rule or the scoring model already
-            # decided to ask.
+            # what it is missing. In explain_only the scoring model already decided to ask.
             if (
                 not explain_only
                 and str(parsed.get("decision") or "").strip().lower() == "ask"
@@ -1404,7 +1405,7 @@ class PermissionApprover:
         return ApprovalVerdict(
             action="ask",
             stage=ask_stage if risk_hint else "fallback",
-            summary=f"準備執行：{ctx.title or '工具操作'}",
+            summary=ctx.title or "工具操作",
             reason=risk_hint or "自動審批服務暫時無回應，為安全起見請手動確認。",
             impact=f"操作類型：{ctx.kind or '未知'}",
             raw_brief=raw_brief,

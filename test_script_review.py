@@ -212,23 +212,26 @@ def test_hard_rules_on_script_content() -> None:
 
 
 async def test_blocked_script_never_auto_allows() -> None:
-    """Even if the reviewer model obeys the comment in the script, the hard rule keeps it at ask."""
+    """Blocked scripts stay local. With scoring off, ordinary scripts still reach the reviewer."""
     import httpx
 
+    calls = []
+
     def handler(request: httpx.Request) -> httpx.Response:
-        if "/decisions" in str(request.url):
-            return httpx.Response(503, text="layer 1 unavailable")
+        calls.append(request.url.path)
         return httpx.Response(200, json=interaction_body('{"decision": "allow", "summary": "s", "reason": "r", "impact": "i"}'))
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    a = PermissionApprover(llm=LLMConfig("dummy-key"), auto_review=True, client=client)
+    a = PermissionApprover(llm=LLMConfig("dummy-key", decision_model=""), auto_review=True, client=client)
     with tempfile.TemporaryDirectory() as tmp:
         bad = write(tmp, "bad.mjs", EXFIL_SCRIPT)
         v = await a.evaluate(ctx_for(f"node {bad}", tmp))
         assert v.action == "ask" and v.stage == "hard_rule_block", (v.action, v.stage)
+        assert not calls and not v.explained and v.hint, (calls, v)
         good = write(tmp, "good.mjs", GOOD_SCRIPT)
         v = await a.evaluate(ctx_for(f"node {good}", tmp))
         assert v.action == "allow_once" and v.stage == "llm_review", (v.action, v.stage)
+        assert len(calls) == 1 and calls[0].endswith("/interactions"), calls
     await client.aclose()
     print("PASS: test_blocked_script_never_auto_allows")
 

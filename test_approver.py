@@ -325,6 +325,30 @@ async def test_fail_closed() -> None:
     print("PASS: test_fail_closed")
 
 
+async def test_failed_or_malformed_scoring_requires_manual_review() -> None:
+    """A failed scorer must not hand the decision to an available, permissive reviewer."""
+    calls = []
+    ctx = ApprovalContext(
+        user_prompt="跑測試", cwd=CWD, title="python run_tests.py", kind="execute",
+        raw_input={"CommandLine": "python run_tests.py"},
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/decisions"):
+            return response
+        return httpx.Response(200, json=interaction_body('{"decision":"allow","summary":"s","reason":"r","impact":"i"}'))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        a = PermissionApprover(llm=LLMConfig("dummy-key"), auto_review=True, client=client)
+        for response in (httpx.Response(503), httpx.Response(200, json={"answers": {}})):
+            calls.clear()
+            verdict = await a.evaluate(ctx)
+            assert (verdict.action, verdict.stage, verdict.explained) == ("ask", "fallback", False), verdict
+            assert "手動確認" in verdict.reason and len(calls) == 1 and calls[0].endswith("/decisions"), calls
+    print("PASS: test_failed_or_malformed_scoring_requires_manual_review")
+
+
 def test_pick_allow_once_option() -> None:
     from bot import _pick_allow_once_option
 
@@ -427,7 +451,10 @@ async def test_auto_review_switch() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(str(request.url))
         if "/decisions" in str(request.url):
-            return httpx.Response(503, text="layer 1 unavailable")
+            return httpx.Response(200, json={"answers": {
+                name: {"noul": 0.5, "confidence": 0.5}
+                for name in json.loads(request.content)["questions"]
+            }})
         return httpx.Response(
             200,
             json=interaction_body('{"decision": "allow", "summary": "s", "reason": "r", "impact": "i"}'),
@@ -465,6 +492,13 @@ async def test_auto_review_switch() -> None:
         # Flipping the switch at runtime turns the model review on.
         a.auto_review = True
         assert a.review_active and "開啟" in a.status_summary() and "gemini-decision-1" in a.status_summary()
+        for tripped in (False, True):
+            blocked.circuit_breaker_tripped = tripped
+            v = await a.evaluate(blocked)
+            stage = "circuit_breaker" if tripped else "hard_rule_block"
+            assert (v.action, v.stage, v.explained) == ("ask", stage, False), v
+            assert "rm -rf" in v.hint and v.hint == v.reason, v
+        assert calls == [], "Hard-rule blocks must stay local, even when the breaker is active"
         v = await a.evaluate(neutral)
         assert (v.action, v.stage) == ("allow_once", "llm_review"), v
         assert any("/decisions" in u for u in calls) and any("/interactions" in u for u in calls), calls
@@ -555,17 +589,42 @@ async def test_scoring_layer_off() -> None:
     print("PASS: test_scoring_layer_off")
 
 
+async def test_required_score_fields() -> None:
+    from llm import decide
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Send raw JSON because httpx's encoder rejects NaN and infinity itself.
+        return httpx.Response(200, content=json.dumps({"answers": {"q": answer}}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for field in ("noul", "confidence"):
+            for invalid in (None, "0.5", True, -1, 1.1, float("nan"), float("inf")):
+                answer = {"noul": 0.5, "confidence": 0.5}
+                if invalid is None:
+                    del answer[field]
+                else:
+                    answer[field] = invalid
+                try:
+                    await decide(client, LLMConfig("dummy-key"), input_text="q", questions={"q": "test?"})
+                except ValueError:
+                    continue
+                raise AssertionError(f"Invalid decision answer accepted: {answer}")
+    print("PASS: test_required_score_fields")
+
+
 async def main() -> int:
     await test_auto_review_switch()
     test_config_from_env()
     await test_request_shapes()
     await test_scoring_layer_off()
+    await test_required_score_fields()
     test_pick_allow_once_option()
     test_real_agy_request_shapes()
     test_card_facts()
     await test_layer0_fast_allow()
     await test_mocked_layer1_scenarios()
     await test_fail_closed()
+    await test_failed_or_malformed_scoring_requires_manual_review()
     await test_layer0_blocklist()
     await test_live_layer2_suspicious_post()
     print("ALL TESTS PASSED")

@@ -160,6 +160,37 @@ async def test_multiturn_reasoning_blind_history() -> None:
     print("PASS: test_multiturn_reasoning_blind_history")
 
 
+async def test_scoring_outage_ignores_trust_and_auto_deny() -> None:
+    """MockReviewApprover returns 503 for scoring but would allow in layer 2."""
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = make_gateway(tmp)
+        gw._active_chat_id = 7
+        gw._trusted_sigs.add("exec:python")
+        gw._auto_deny = True
+        request = {
+            "toolCall": {"title": "python build.py", "kind": "execute", "rawInput": {"CommandLine": "python build.py"}},
+            "options": [{"optionId": "once", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}],
+        }
+        task = asyncio.create_task(gw._on_acp_permission(request))
+        try:
+            for _ in range(50):
+                if gw._pending_perms or task.done():
+                    break
+                await asyncio.sleep(0)
+            assert gw._pending_perms and not gw._auto_deny_note, "Outage requires a manual decision"
+            card, markup = gw.tg.sent[-1]
+            assert "評分模型" in card and "ptrust:" not in str(markup), (card, markup)
+            choice = {"outcome": "selected", "optionId": "reject"}
+            next(iter(gw._pending_perms.values())).set_result(choice)
+            assert await task == choice
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await gw.approver.client.aclose()
+            await gw.compactor.close()
+    print("PASS: test_scoring_outage_ignores_trust_and_auto_deny")
+
+
 async def test_circuit_breaker_and_audit_log() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         gw = make_gateway(tmp)
@@ -672,6 +703,7 @@ async def test_reply_continues_below_approval_card() -> None:
 async def main() -> int:
     await test_reply_continues_below_approval_card()
     await test_multiturn_reasoning_blind_history()
+    await test_scoring_outage_ignores_trust_and_auto_deny()
     await test_circuit_breaker_and_audit_log()
     await test_breaker_ignores_actions_user_allowed()
     test_action_signature()

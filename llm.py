@@ -99,14 +99,22 @@ async def decide(
     )
     if resp.status_code >= 400:
         raise RuntimeError(f"decisions HTTP {resp.status_code}: {resp.text[:200]}")
-    answers = resp.json().get("answers") or {}
-    return {
-        name: {
-            "noul": float((answers.get(name) or {}).get("noul", 0.5)),
-            "confidence": float((answers.get(name) or {}).get("confidence", 0.0)),
-        }
-        for name in questions
-    }
+    # An incomplete response is a scoring failure, not an uncertain score.
+    body = resp.json()
+    answers = body.get("answers") if isinstance(body, dict) else None
+    result: dict[str, dict[str, float]] = {}
+    for name in questions:
+        answer = answers.get(name) if isinstance(answers, dict) else None
+        if not isinstance(answer, dict):
+            raise ValueError(f"Missing decision answer for {name}")
+        result[name] = {}
+        for field in ("noul", "confidence"):
+            value = answer.get(field)
+            # Reject booleans, strings and non-finite numbers as well as out-of-range values.
+            if type(value) not in (int, float) or not 0 <= value <= 1:
+                raise ValueError(f"Invalid decision answer for {name}.{field}")
+            result[name][field] = float(value)
+    return result
 
 
 async def generate_text(

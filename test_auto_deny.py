@@ -65,11 +65,11 @@ async def test_wider_look() -> None:
         v = await a._evaluate_review(c, explain_only=False)
         assert (v.action, v.widened, len(seen)) == ("ask", False, 1), (v, len(seen))
 
-        # a rule or the scoring model already decided to ask: never widened, never allowed
+        # The scoring model already decided to ask: never widened, never allowed.
         seen = []
         approver_mod.generate_text = scripted([ASK_MORE, ALLOW], seen)
-        v = await a._evaluate_review(c, explain_only=True, risk_hint="遞迴刪除", ask_stage="hard_rule_block")
-        assert (v.action, v.stage, v.widened, len(seen)) == ("ask", "hard_rule_block", False, 1), (v, len(seen))
+        v = await a._evaluate_review(c, explain_only=True, risk_hint="評分模型警示", ask_stage="decision_high_risk")
+        assert (v.action, v.stage, v.widened, len(seen)) == ("ask", "decision_high_risk", False, 1), (v, len(seen))
 
         # the second call fails to parse -> keep the first answer (ask)
         seen = []
@@ -191,9 +191,10 @@ async def test_auto_deny() -> None:
             await task
 
         # hard rule: the rule's own wording is what agy is told
-        g = gateway(ApprovalVerdict(action="ask", stage="hard_rule_block", summary="s", reason="模型的說法", hint="指令包含 rm -r"), True)
+        g = gateway(ApprovalVerdict(action="ask", stage="hard_rule_block", summary="s", reason="模型的說法",
+                                    hint="指令包含 rm -r", explained=False), True)
         g._active_chat_id = 1
-        assert await g._on_acp_permission(PERM) == {"outcome": "selected", "optionId": "deny"}
+        assert await asyncio.wait_for(g._on_acp_permission(PERM), 2) == {"outcome": "selected", "optionId": "deny"}
         assert "指令包含 rm -r" in g._auto_deny_note and "模型的說法" not in g._auto_deny_note
 
         # no one-time reject option offered -> cancel instead of picking something else

@@ -43,7 +43,45 @@ def agent_environment(source: Optional[dict[str, str]] = None) -> dict[str, str]
 
 
 @dataclass
-class ACPClient:
+class _SessionConfig:
+    """Model metadata from one ACP session, staged before a switch is committed."""
+
+    current_mode: str = field(default="default", init=False, repr=False)
+    current_model: str = field(default="", init=False, repr=False)
+    current_thought_level: str = field(default="", init=False, repr=False)
+    available_models: list[dict[str, str]] = field(default_factory=list, init=False, repr=False)
+    available_thought_levels: list[dict[str, str]] = field(default_factory=list, init=False, repr=False)
+
+    def _sync_config_options(self, config_options: Any) -> None:
+        if not isinstance(config_options, list):
+            return
+        for item in config_options:
+            if not isinstance(item, dict):
+                continue
+            cid = item.get("id")
+            cur = str(item.get("currentValue") or "").strip()
+            raw_opts = item.get("options")
+            parsed_opts: list[dict[str, str]] = []
+            if isinstance(raw_opts, list):
+                for opt in raw_opts:
+                    if isinstance(opt, dict) and opt.get("value") is not None:
+                        val = str(opt["value"])
+                        name = str(opt.get("name") or val)
+                        parsed_opts.append({"value": val, "name": name})
+            if cid == "model":
+                if cur:
+                    self.current_model = cur
+                if parsed_opts:
+                    self.available_models = parsed_opts
+            elif cid == "thought_level":
+                if cur:
+                    self.current_thought_level = cur
+                if parsed_opts:
+                    self.available_thought_levels = parsed_opts
+
+
+@dataclass
+class ACPClient(_SessionConfig):
     agy_cmd: str = "agy"
     cwd: str = field(default_factory=os.getcwd)
     model: str = ""  # model config value to pin on every new session (e.g. "gemini-4-hydrogen")
@@ -61,14 +99,13 @@ class ACPClient:
     _next_id: int = field(default=1, init=False, repr=False)
     _pending: dict[int, asyncio.Future] = field(default_factory=dict, init=False, repr=False)
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _session_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _session_id: Optional[str] = field(default=None, init=False, repr=False)
     _initialized: bool = field(default=False, init=False, repr=False)
     _agent_info: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
-    current_mode: str = field(default="default", init=False, repr=False)
-    current_model: str = field(default="", init=False, repr=False)
-    current_thought_level: str = field(default="", init=False, repr=False)
-    available_models: list[dict[str, str]] = field(default_factory=list, init=False, repr=False)
-    available_thought_levels: list[dict[str, str]] = field(default_factory=list, init=False, repr=False)
+    _permission_tasks: set[asyncio.Task] = field(default_factory=set, init=False, repr=False)
+    _cancel_seq: int = field(default=0, init=False, repr=False)
+    _stop_seq: int = field(default=0, init=False, repr=False)
 
     @property
     def is_running(self) -> bool:
@@ -108,100 +145,121 @@ class ACPClient:
         )
 
     async def start(self) -> None:
+        # A successful handshake alone does not mean session/new or model setup succeeded.
+        async with self._session_lock:
+            if not self.is_running or not self._initialized or not self._session_id:
+                await self._new_session(self.cwd, keep_overrides=True)
+
+    async def _ensure_initialized(self, cwd: str) -> None:
         if self.is_running and self._initialized:
             return
 
         await self.stop()
 
         argv = self._resolve_command()
-        os.makedirs(self.cwd, exist_ok=True)
-        logger.info("Starting ACP server: %s (cwd=%s)", argv, self.cwd)
+        logger.info("Starting ACP server: %s (cwd=%s)", argv, cwd)
 
         # On Windows, .cmd/.bat shims need cmd.exe /c if create_subprocess_exec is used
         if sys.platform == "win32" and argv[0].lower().endswith((".cmd", ".bat")):
             argv = ["cmd.exe", "/c", *argv]
 
-        self._proc = await asyncio.create_subprocess_exec(
+        stop_seq = self._stop_seq
+        proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=self.cwd,
+            cwd=cwd,
             env=agent_environment(),
             limit=16 * 1024 * 1024,  # 16 MB line buffer for large diffs/tool outputs
         )
 
+        if self._stop_seq != stop_seq:
+            # stop() can interrupt a slow spawn before there is a process handle to close.
+            await self._terminate(proc)
+            raise RuntimeError("ACP server stopped during startup")
+        self._proc = proc
         self._reader_task = asyncio.create_task(self._read_stdout_loop(), name="acp-stdout")
         self._stderr_task = asyncio.create_task(self._read_stderr_loop(), name="acp-stderr")
 
-        # 1. ACP initialize handshake
-        init_res = await self.request(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {
-                    "name": "agy-tg-gateway",
-                    "version": "1.0.0",
+        try:
+            init_res = await self.request(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "agy-tg-gateway", "version": "1.0.0"},
                 },
-            },
-            timeout=60.0,
-        )
+                timeout=60.0,
+            )
+        except (Exception, asyncio.CancelledError):
+            if self._proc is proc:
+                await self.stop()
+            raise
+        if self._proc is not proc or not self.is_running:
+            raise RuntimeError("ACP server stopped during initialization")
         self._agent_info = init_res or {}
         self._initialized = True
         logger.info("ACP initialized: %s", self._agent_info)
 
-        # 2. Start initial session
-        await self.new_session(self.cwd, keep_overrides=True)
-
     async def new_session(self, cwd: Optional[str] = None, keep_overrides: bool = False) -> str:
         """Open a new session. Unless `keep_overrides`, it goes back to the default model/thought level."""
-        if not keep_overrides:
-            self.session_model = ""
-            self.session_thought_level = ""
-        if cwd:
-            self.cwd = os.path.abspath(cwd)
-            os.makedirs(self.cwd, exist_ok=True)
+        async with self._session_lock:
+            return await self._new_session(cwd, keep_overrides)
 
-        if not self.is_running or not self._initialized:
-            await self.start()
-            assert self._session_id is not None
-            return self._session_id
-
-        res = await self.request(
-            "session/new",
-            {
-                "cwd": self.cwd,
-                "mcpServers": [],
-            },
-            timeout=30.0,
-        )
+    async def _new_session(self, cwd: Optional[str], keep_overrides: bool) -> str:
+        target = os.path.abspath(cwd or self.cwd)
+        os.makedirs(target, exist_ok=True)
+        await self._ensure_initialized(target)
+        res = await self.request("session/new", {"cwd": target, "mcpServers": []}, timeout=30.0)
         sid = res.get("sessionId") if isinstance(res, dict) else None
-        if not sid:
+        if not isinstance(sid, str) or not sid.strip():
             raise RuntimeError(f"session/new did not return sessionId: {res}")
-        self._session_id = sid
-        logger.info("ACP session created: %s (cwd=%s)", sid, self.cwd)
-
-        self.current_mode = ((res.get("modes") or {}).get("currentModeId")) or "default"
-        if self.mode and self.mode != self.current_mode:
-            try:
-                await self.request("session/set_mode", {"sessionId": sid, "modeId": self.mode}, timeout=15.0)
-                self.current_mode = self.mode
-                logger.info("ACP session mode set to %s", self.mode)
-            except Exception as exc:
-                logger.warning("Could not set session mode %r (staying in %s): %s", self.mode, self.current_mode, exc)
-
-        self.current_model = ((res.get("models") or {}).get("currentModelId")) or ""
-        self._sync_config_options(res.get("configOptions"))
-
-        await self._apply_model_and_thinking(sid)
+        await self._activate_session(sid, target, res, keep_overrides)
+        logger.info("ACP session created: %s (cwd=%s)", sid, target)
         return sid
 
-    async def _apply_model_and_thinking(self, sid: str) -> None:
-        """Put the session on the wanted model and thinking level. agy starts (and resumes)
-        sessions on its own default model, which can be a pricier one."""
-        want_model = self.session_model or self.model
-        if want_model and not self.current_model.startswith(want_model):
+    async def resume_session(self, session_id: str, cwd: Optional[str] = None, keep_overrides: bool = False) -> str:
+        """Resume an existing session. By default it uses the configured model/thought level."""
+        async with self._session_lock:
+            return await self._resume_session(session_id, cwd, keep_overrides)
+
+    async def _resume_session(self, session_id: str, cwd: Optional[str], keep_overrides: bool) -> str:
+        if not session_id or not session_id.strip():
+            raise ValueError("Missing ACP session id")
+        target = os.path.abspath(cwd or self.cwd)
+        await self._ensure_initialized(target)
+        if not self.can_resume:
+            raise RuntimeError("這個版本的 agy 不支援載回舊對話（session/resume）")
+        res = await self.request(
+            "session/resume",
+            {"sessionId": session_id, "cwd": target, "mcpServers": []},
+            timeout=30.0,
+        )
+        await self._activate_session(session_id, target, res if isinstance(res, dict) else {}, keep_overrides)
+        logger.info("ACP session resumed: %s (cwd=%s)", session_id, target)
+        return session_id
+
+    async def _activate_session(self, sid: str, cwd: str, res: dict[str, Any], keep_overrides: bool) -> None:
+        # Keep the old session, cwd and overrides together until the new one is usable.
+        # Resume may omit the option lists. Retain the choices but never infer the active
+        # model or thinking level from a different conversation.
+        proc = self._proc
+        cfg = _SessionConfig()
+        cfg.available_models = self.available_models
+        cfg.available_thought_levels = self.available_thought_levels
+        cfg.current_mode = (res.get("modes") or {}).get("currentModeId") or "default"
+        cfg.current_model = (res.get("models") or {}).get("currentModelId") or ""
+        cfg._sync_config_options(res.get("configOptions"))
+        if self.mode and self.mode != cfg.current_mode:
+            try:
+                await self.request("session/set_mode", {"sessionId": sid, "modeId": self.mode}, timeout=15.0)
+                cfg.current_mode = self.mode
+            except Exception as exc:
+                logger.warning("Could not set session mode %r (staying in %s): %s", self.mode, cfg.current_mode, exc)
+
+        want_model = (self.session_model if keep_overrides else "") or self.model
+        if want_model and not cfg.current_model.startswith(want_model):
             # Fail loudly: silently falling back to a pricier default model would burn quota.
             try:
                 set_res = await self.request(
@@ -210,101 +268,50 @@ class ACPClient:
                     timeout=15.0,
                 )
             except Exception as exc:
-                self._session_id = None
-                raise RuntimeError(f"無法把模型切到 {want_model}（目前 {self.current_model}）：{exc}") from exc
-            self.current_model = want_model
-            if isinstance(set_res, dict) and set_res.get("configOptions"):
-                self._sync_config_options(set_res.get("configOptions"))
-            logger.info("ACP session model set to %s", want_model)
+                raise RuntimeError(f"無法把模型切到 {want_model}（目前 {cfg.current_model}）：{exc}") from exc
+            cfg.current_model = want_model
+            if isinstance(set_res, dict):
+                cfg._sync_config_options(set_res.get("configOptions"))
+            if not cfg.current_model.startswith(want_model):
+                raise RuntimeError(f"無法把模型切到 {want_model}（目前 {cfg.current_model}）")
 
-        want_think = self.session_thought_level or self.thought_level
-        if want_think and want_think != self.current_thought_level:
+        want_think = (self.session_thought_level if keep_overrides else "") or self.thought_level
+        if want_think and want_think != cfg.current_thought_level:
             try:
                 think_res = await self.request(
                     "session/set_config_option",
                     {"sessionId": sid, "configId": "thought_level", "value": want_think},
                     timeout=15.0,
                 )
-                self.current_thought_level = want_think
-                if isinstance(think_res, dict) and think_res.get("configOptions"):
-                    self._sync_config_options(think_res.get("configOptions"))
-                logger.info("ACP session thought_level set to %s", want_think)
+                cfg.current_thought_level = want_think
+                if isinstance(think_res, dict):
+                    cfg._sync_config_options(think_res.get("configOptions"))
             except Exception as exc:
-                logger.warning(
-                    "Could not set thought_level %r (staying in %s): %s",
-                    want_think,
-                    self.current_thought_level,
-                    exc,
-                )
+                logger.warning("Could not set thought_level %r (staying in %s): %s", want_think, cfg.current_thought_level, exc)
 
-    async def resume_session(self, session_id: str, cwd: Optional[str] = None, keep_overrides: bool = False) -> str:
-        """Go back to an earlier session that agy still keeps, with its full context.
-        Unless `keep_overrides`, it goes back to the default model/thought level."""
-        # Nothing on this client changes until agy has accepted the resume: if it fails,
-        # the current session and its cwd stay as they were.
-        target_cwd = os.path.abspath(cwd) if cwd else self.cwd
-        if not self.is_running or not self._initialized:
-            await self.start()
-        if not self.can_resume:
-            raise RuntimeError("這個版本的 agy 不支援載回舊對話（session/resume）")
-        res = await self.request(
-            "session/resume",
-            {"sessionId": session_id, "cwd": target_cwd, "mcpServers": []},
-            timeout=30.0,
-        )
-        self.cwd = target_cwd
-        self._session_id = session_id
+        if self._proc is not proc or not self.is_running or not self._initialized:
+            raise RuntimeError("ACP server stopped during session setup")
+        self._session_id, self.cwd = sid, cwd
+        self.current_mode, self.current_model = cfg.current_mode, cfg.current_model
+        self.current_thought_level = cfg.current_thought_level
+        self.available_models, self.available_thought_levels = cfg.available_models, cfg.available_thought_levels
         if not keep_overrides:
             self.session_model = ""
             self.session_thought_level = ""
-        if isinstance(res, dict):
-            self.current_mode = ((res.get("modes") or {}).get("currentModeId")) or "default"
-            self.current_model = ((res.get("models") or {}).get("currentModelId")) or self.current_model
-            self._sync_config_options(res.get("configOptions"))
-        if self.mode and self.mode != self.current_mode:
-            try:
-                await self.request("session/set_mode", {"sessionId": session_id, "modeId": self.mode}, timeout=15.0)
-                self.current_mode = self.mode
-            except Exception as exc:
-                logger.warning("Could not set session mode %r on resumed session: %s", self.mode, exc)
-        await self._apply_model_and_thinking(session_id)
-        logger.info("ACP session resumed: %s (cwd=%s)", session_id, self.cwd)
-        return session_id
 
-    def _sync_config_options(self, config_options: Any) -> None:
-        if not isinstance(config_options, list):
-            return
-        for item in config_options:
-            if not isinstance(item, dict):
-                continue
-            cid = item.get("id")
-            cur = str(item.get("currentValue") or "").strip()
-            raw_opts = item.get("options")
-            parsed_opts: list[dict[str, str]] = []
-            if isinstance(raw_opts, list):
-                for opt in raw_opts:
-                    if isinstance(opt, dict) and opt.get("value") is not None:
-                        val = str(opt["value"])
-                        name = str(opt.get("name") or val)
-                        parsed_opts.append({"value": val, "name": name})
-            if cid == "model":
-                if cur:
-                    self.current_model = cur
-                if parsed_opts:
-                    self.available_models = parsed_opts
-            elif cid == "thought_level":
-                if cur:
-                    self.current_thought_level = cur
-                if parsed_opts:
-                    self.available_thought_levels = parsed_opts
+    async def _ready_session(self) -> str:
+        if not self.is_running or not self._initialized or not self._session_id:
+            await self.start()
+        if not self._session_id:
+            raise RuntimeError("ACP session is unavailable")
+        return self._session_id
 
     async def set_model(self, model_value: str, persist: bool = False) -> str:
         """Switch the active session's model. With `persist` it also becomes the default for new sessions."""
-        if not self.is_running or not self._initialized or not self._session_id:
-            await self.start()
+        sid = await self._ready_session()
         res = await self.request(
             "session/set_config_option",
-            {"sessionId": self._session_id, "configId": "model", "value": model_value},
+            {"sessionId": sid, "configId": "model", "value": model_value},
             timeout=15.0,
         )
         if persist:
@@ -320,11 +327,10 @@ class ACPClient:
 
     async def set_thought_level(self, level_value: str, persist: bool = False) -> str:
         """Switch the active session's thinking level. With `persist` it also becomes the default."""
-        if not self.is_running or not self._initialized or not self._session_id:
-            await self.start()
+        sid = await self._ready_session()
         res = await self.request(
             "session/set_config_option",
-            {"sessionId": self._session_id, "configId": "thought_level", "value": level_value},
+            {"sessionId": sid, "configId": "thought_level", "value": level_value},
             timeout=15.0,
         )
         if persist:
@@ -345,8 +351,10 @@ class ACPClient:
         timeout: float = 600.0,
     ) -> dict[str, Any]:
         """Send a user turn. `images` is a list of {"mimeType", "data"(base64)} blocks."""
-        if not self.is_running or not self._initialized or not self._session_id:
-            await self.start()
+        cancel_seq = self._cancel_seq
+        sid = await self._ready_session()
+        if cancel_seq != self._cancel_seq:  # cancelled during startup, before there was a session to notify
+            return {"stopReason": "cancelled"}
 
         blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
         for img in images or []:
@@ -355,43 +363,52 @@ class ACPClient:
         return await self.request(
             "session/prompt",
             {
-                "sessionId": self._session_id,
+                "sessionId": sid,
                 "prompt": blocks,
             },
             timeout=timeout,
         )
 
     async def cancel(self) -> None:
+        self._cancel_seq += 1
         if not self.is_running or not self._session_id:
             return
         await self.notify("session/cancel", {"sessionId": self._session_id})
 
-    async def stop(self) -> None:
-        self._initialized = False
-        self._session_id = None
-
+    def _fail_pending(self, message: str) -> None:
+        # A stopped ACP process is a failed RPC, not a request to cancel the caller's task.
         for fut in self._pending.values():
             if not fut.done():
-                fut.cancel()
+                fut.set_exception(RuntimeError(message))
         self._pending.clear()
 
-        if self._proc is not None:
-            try:
-                if self._proc.returncode is None:
-                    self._proc.terminate()
-                    try:
-                        await asyncio.wait_for(self._proc.wait(), timeout=3.0)
-                    except asyncio.TimeoutError:
-                        self._proc.kill()
-            except ProcessLookupError:
-                pass
-            self._proc = None
+    async def stop(self) -> None:
+        self._stop_seq += 1
+        self._initialized = False
+        self._session_id = None
+        self._fail_pending("ACP server stopped")
+        proc, self._proc = self._proc, None
+        tasks = [t for t in (self._reader_task, self._stderr_task, *self._permission_tasks) if t is not None]
+        self._reader_task = self._stderr_task = None
+        self._permission_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if proc is not None:
+            await self._terminate(proc)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-        for task in (self._reader_task, self._stderr_task):
-            if task and not task.done():
-                task.cancel()
-        self._reader_task = None
-        self._stderr_task = None
+    @staticmethod
+    async def _terminate(proc: asyncio.subprocess.Process) -> None:
+        try:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+        except ProcessLookupError:
+            pass
 
     async def request(
         self, method: str, params: dict[str, Any], timeout: float = 60.0
@@ -410,12 +427,14 @@ class ACPClient:
             "method": method,
             "params": params,
         }
-        await self._send_json(payload)
-
         try:
+            await self._send_json(payload)
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._pending.pop(req_id, None)
+            if fut.done() and not fut.cancelled():
+                # Stop may have failed the future while the write itself also failed.
+                fut.exception()
 
     async def notify(self, method: str, params: dict[str, Any]) -> None:
         payload = {
@@ -426,12 +445,15 @@ class ACPClient:
         await self._send_json(payload)
 
     async def _send_json(self, obj: dict[str, Any]) -> None:
-        if self._proc is None or self._proc.stdin is None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
             raise RuntimeError("ACP stdin unavailable")
         data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
         async with self._write_lock:
-            self._proc.stdin.write(data)
-            await self._proc.stdin.drain()
+            if self._proc is not proc:
+                raise RuntimeError("ACP server changed before write")
+            proc.stdin.write(data)
+            await proc.stdin.drain()
 
     async def _read_stderr_loop(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
@@ -447,11 +469,12 @@ class ACPClient:
             pass
 
     async def _read_stdout_loop(self) -> None:
-        assert self._proc is not None and self._proc.stdout is not None
+        proc = self._proc
+        assert proc is not None and proc.stdout is not None
         try:
             while True:
-                line = await self._proc.stdout.readline()
-                if not line:
+                line = await proc.stdout.readline()
+                if not line or self._proc is not proc:
                     break
                 raw = line.decode("utf-8", errors="replace").strip()
                 if not raw:
@@ -466,11 +489,10 @@ class ACPClient:
         except asyncio.CancelledError:
             pass
         finally:
-            # Fail any in-flight requests if process exited unexpectedly
-            for fut in list(self._pending.values()):
-                if not fut.done():
-                    fut.set_exception(RuntimeError("ACP server exited unexpectedly"))
-            self._pending.clear()
+            # An old reader must never fail RPCs belonging to a newly started process.
+            if self._proc is proc:
+                self._initialized = False
+                self._fail_pending("ACP server exited unexpectedly")
 
     async def _dispatch_message(self, msg: dict[str, Any]) -> None:
         # 1. Response to one of our requests
@@ -489,10 +511,11 @@ class ACPClient:
 
         method = msg.get("method")
         params = msg.get("params") or {}
+        sid = params.get("sessionId", self._session_id) if isinstance(params, dict) else None
 
         # 2. Notification from Agent -> Client (e.g. session/update)
         if "id" not in msg:
-            if method == "session/update" and self.on_update:
+            if method == "session/update" and self.on_update and sid and sid == self._session_id:
                 try:
                     await self.on_update(params)
                 except Exception:
@@ -502,7 +525,9 @@ class ACPClient:
         # 3. Request from Agent -> Client (e.g. session/request_permission)
         req_id = msg["id"]
         if method == "session/request_permission":
-            asyncio.create_task(self._handle_permission_request(req_id, params))
+            task = asyncio.create_task(self._handle_permission_request(req_id, params, sid, self._cancel_seq))
+            self._permission_tasks.add(task)
+            task.add_done_callback(self._permission_tasks.discard)
         else:
             # Unsupported client-side capability method
             await self._send_json(
@@ -516,25 +541,24 @@ class ACPClient:
                 }
             )
 
-    async def _handle_permission_request(self, req_id: Any, params: dict[str, Any]) -> None:
+    async def _handle_permission_request(
+        self, req_id: Any, params: dict[str, Any], sid: Optional[str], cancel_seq: int
+    ) -> None:
+        proc = self._proc
+        response = {"jsonrpc": "2.0", "id": req_id}
         try:
-            if self.on_permission:
+            if self.on_permission and sid and sid == self._session_id and cancel_seq == self._cancel_seq:
                 outcome = await self.on_permission(params)
             else:
                 outcome = {"outcome": "cancelled"}
-            await self._send_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"outcome": outcome},
-                }
-            )
+            if sid != self._session_id or cancel_seq != self._cancel_seq:
+                outcome = {"outcome": "cancelled"}
+            response["result"] = {"outcome": outcome}
         except Exception as exc:
             logger.exception("Failed handling permission request")
-            await self._send_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32000, "message": str(exc)},
-                }
-            )
+            response["error"] = {"code": -32000, "message": str(exc)}
+        if self._proc is proc:
+            try:
+                await self._send_json(response)
+            except Exception:
+                logger.exception("Failed writing permission response")

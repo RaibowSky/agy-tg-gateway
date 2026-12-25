@@ -237,7 +237,7 @@ def test_network_command_matching() -> None:
             "(New-Object Net.WebClient).DownloadString('https://a.b')",
         ):
             status, reason = a._check_hard_rules(cmd(command, tmp))
-            assert status == "block" and "網路傳輸" in reason, (command, status, reason)
+            assert status == "block" and "會連網" in reason, (command, status, reason)
 
         # Words that merely contain these names, or URLs, are not commands.
         for command in ("git status", "python -m libcurl_check", "echo incurling", "node build.js --ftp-mode"):

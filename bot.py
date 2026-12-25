@@ -18,6 +18,7 @@ import os
 import re
 import time
 import uuid
+from functools import cached_property
 from typing import Any, Optional
 
 import httpx
@@ -352,8 +353,11 @@ class TelegramAPI:
 
     async def send_markdown(self, chat_id: int, markdown: str) -> int:
         """Send agent Markdown as rich text; fall back to plain text if Telegram rejects the markup."""
+        rendered = md_to_html(markdown)
+        if len(rendered) > 4096:
+            return await self.send_message(chat_id, markdown)
         try:
-            return await self.send_message(chat_id, md_to_html(markdown), parse_mode="HTML")
+            return await self.send_message(chat_id, rendered, parse_mode="HTML")
         except TelegramRateLimit:
             raise
         except RuntimeError as exc:
@@ -368,11 +372,15 @@ class TelegramAPI:
         reply_markup: Optional[dict[str, Any]] = None,
         retry: bool = True,
     ) -> None:
+        rendered = md_to_html(markdown)
+        if len(rendered) > 4096:
+            await self.edit_message(chat_id, message_id, markdown, reply_markup=reply_markup, retry=retry)
+            return
         try:
             await self.edit_message(
                 chat_id,
                 message_id,
-                md_to_html(markdown),
+                rendered,
                 reply_markup=reply_markup,
                 parse_mode="HTML",
                 retry=retry,
@@ -508,6 +516,11 @@ class Gateway:
         self._turn_queue: asyncio.Queue[tuple[int, list[dict[str, Any]]]] = asyncio.Queue()
         self._worker_task: Optional[asyncio.Task] = None
         self._busy = False
+
+    @cached_property
+    def _session_lock(self) -> asyncio.Lock:
+        """Serialize session changes, never holding this lock while agy waits for permission."""
+        return asyncio.Lock()
 
     def _push_user_history(self, text: str) -> None:
         item = (text or "").strip()[:600]
@@ -761,31 +774,45 @@ class Gateway:
             finally:
                 self._busy = False
 
-    async def _cancel_active_turn(self) -> int:
-        self._turn_cancelled = True
-        self._auto_deny_note = ""  # a stopped turn must not be restarted by the follow-up
-        await self.acp.cancel()
+    def _expire_permissions(self) -> None:
+        if not getattr(self, "_pending_perms", None):
+            return
         for fut in self._pending_perms.values():
             if not fut.done():
                 fut.set_result({"outcome": "cancelled"})
         self._pending_perms.clear()
         self._pending_perm_meta.clear()
         self._pending_perm_sig.clear()
-        return self._clear_queue()
+
+    async def _cancel_active_turn(self, *, notify: bool = True) -> int:
+        # Invalidate downloads, in-flight reviews and replies before the first await.
+        self._turn_seq += 1
+        self._turn_cancelled = True
+        self._auto_deny_note = ""
+        self._expire_permissions()
+        dropped = self._clear_queue()
+        if notify:
+            try:
+                await self.acp.cancel()
+            except Exception as exc:
+                logger.warning("Could not notify agy of cancellation: %s", exc)
+        return dropped
 
     async def _restart_agent(self, chat_id: int) -> None:
         """Restart the agy process (so an updated agy and its new models take effect) and
         resume the current conversation in it. If agy cannot resume it, the next message
         goes through the same hand-over as after a gateway restart."""
-        dropped = 0
-        if self._turn_lock.locked():
-            dropped = await self._cancel_active_turn()
+        active = self._turn_lock.locked()
+        dropped = await self._cancel_active_turn(notify=active)
+        if active:
             for _ in range(30):  # let the cancelled turn finish before its process goes away
                 if not self._turn_lock.locked():
                     break
                 await asyncio.sleep(0.5)
-        else:
-            dropped = self._clear_queue()
+        async with self._session_lock:
+            await self._restart_process(chat_id, dropped)
+
+    async def _restart_process(self, chat_id: int, dropped: int) -> None:
         notice_id = await self.tg.send_message(chat_id, "🔁 正在重開 agy...")
 
         def version() -> str:
@@ -794,8 +821,11 @@ class Gateway:
 
         old_version = version() if self.acp.is_running else "（未執行）"
         old_models = {m.get("value") for m in self.acp.available_models}
-        old_sid = self.acp.session_id
+        old_sid = self.compactor.owner or self.acp.session_id
         cwd = self.acp.cwd
+        # Keep the handoff even if the process itself cannot start. A pending
+        # /compact summary belongs in the new session and takes precedence.
+        self._needs_restart_handoff = self.compactor.has_turns and not bool(self._pending_handoff)
         try:
             await self.acp.stop()
             await self.acp.start()
@@ -804,10 +834,11 @@ class Gateway:
             return
 
         resumed = False
-        if old_sid and self.compactor.has_turns:
+        if old_sid and self._needs_restart_handoff:
             try:
                 await self.acp.resume_session(old_sid, cwd, keep_overrides=True)
                 resumed = True
+                self._needs_restart_handoff = False
             except Exception as exc:
                 logger.warning("Could not resume %s after restarting agy: %s", old_sid, exc)
                 self._needs_restart_handoff = True  # hand over with a summary on the next message
@@ -826,6 +857,8 @@ class Gateway:
             lines.append(f"已清掉 {dropped} 個排隊任務。")
         if resumed:
             lines.append("已接回原本的對話（完整上下文）。")
+        elif self._pending_handoff:
+            lines.append("下一則訊息會帶上已準備好的前情提要。")
         elif self.compactor.has_turns:
             lines.append("原本的對話接不回來，下一則訊息會先帶上前情提要再繼續（舊對話仍可用 /topics 找回）。")
         else:
@@ -975,6 +1008,7 @@ class Gateway:
     async def _deliver_new_outbox_files(
         self, chat_id: int, before: dict[str, tuple[int, int]]
     ) -> None:
+        seq = self._turn_seq
         after = self._snapshot_outbox()
         changed = [rel for rel, sig in after.items() if before.get(rel) != sig]
         if not changed:
@@ -988,6 +1022,8 @@ class Gateway:
             changed = changed[:MAX_OUTBOX_PER_TURN]
 
         for rel in changed:
+            if seq != self._turn_seq:
+                return
             real_path, err = self._validate_outgoing_file(rel)
             if not real_path:
                 await self.tg.send_message(chat_id, f"⚠️ 略過傳送 {rel}：{err}")
@@ -1068,6 +1104,7 @@ class Gateway:
 
     async def _handle_messages(self, chat_id: int, msgs: list[dict[str, Any]]) -> None:
         """Turn one batch of messages (album, comment + forward, ...) into a prompt with optional images."""
+        seq = self._turn_seq
         parts: list[str] = []
         images: list[dict[str, str]] = []
         saved_files: list[tuple[str, int, str]] = []
@@ -1083,6 +1120,8 @@ class Gateway:
         )
         last_source: Optional[str] = None
         for m, src in zip(msgs, sources):
+            if seq != self._turn_seq:
+                return
             body = (m.get("text") or m.get("caption") or "").strip()
             if src and src != last_source:
                 parts.append(f"[轉傳自：{src}]")
@@ -1106,6 +1145,8 @@ class Gateway:
                 except Exception as exc:
                     logger.warning("Image download failed: %s", type(exc).__name__)
                     data = None
+                if seq != self._turn_seq:
+                    return
                 if data:
                     images.append({"mimeType": ref[1], "data": base64.b64encode(data).decode("ascii")})
                 else:
@@ -1121,6 +1162,8 @@ class Gateway:
                 except Exception as exc:
                     logger.warning("File download failed: %s", type(exc).__name__)
                     fdata = None
+                if seq != self._turn_seq:
+                    return
                 if fdata:
                     try:
                         rel_path = self._save_inbox_file(fname, fdata)
@@ -1159,7 +1202,29 @@ class Gateway:
         elif saved_files and not has_body and not images:
             parts.append("（請查看上傳的檔案，整理重點或說明內容。）")
 
-        await self._handle_user_prompt(chat_id, "\n\n".join(parts), images)
+        if seq == self._turn_seq:
+            await self._handle_user_prompt(chat_id, "\n\n".join(parts), images, has_files=bool(saved_files))
+
+    async def _new_conversation(self, chat_id: int, target: Optional[str] = None) -> None:
+        dropped = await self._cancel_active_turn(notify=self._turn_lock.locked())
+        try:
+            async with self._session_lock:
+                leaving = self._topic_entry()
+                sid = await self.acp.new_session(target or self.acp.cwd)
+                self._keep_topic(leaving)
+                self.compactor.reset()
+                self._user_history = []
+                self._pending_handoff = ""
+                self._needs_restart_handoff = False
+                self._trusted_sigs.clear()
+                self._save_state()
+        except Exception as exc:
+            action = "切換目錄" if target else "開啟新對話"
+            await self.tg.send_message(chat_id, f"❌ {action}失敗：{exc}")
+            return
+        extra = f"（已清掉 {dropped} 個排隊任務）\n" if dropped else ""
+        action = "已切換目錄並開新對話" if target else "已開啟新對話"
+        await self.tg.send_message(chat_id, f"✅ {action}\n{extra}Session: {sid}\nCWD: {self.acp.cwd}")
 
     async def _handle_command(self, chat_id: int, text: str) -> None:
         parts = text.split(maxsplit=1)
@@ -1189,23 +1254,7 @@ class Gateway:
                 "/autodeny on|off — 自動審核可直接擋下動作並把理由交給 agy（預設關閉）",
             )
         elif cmd == "/new":
-            if self._turn_lock.locked():
-                await self.acp.cancel()
-            dropped = self._clear_queue()
-            try:
-                leaving = self._topic_entry()
-                sid = await self.acp.new_session(self.acp.cwd)
-                self._keep_topic(leaving)  # only once the new session exists
-                self.compactor.reset()
-                self._user_history = []
-                self._pending_handoff = ""
-                self._needs_restart_handoff = False
-                self._trusted_sigs.clear()
-                self._save_state()
-                extra = f"（已清掉 {dropped} 個排隊任務）\n" if dropped else ""
-                await self.tg.send_message(chat_id, f"✅ 已開啟新對話\n{extra}Session: {sid}\nCWD: {self.acp.cwd}")
-            except Exception as exc:
-                await self.tg.send_message(chat_id, f"❌ 開啟新對話失敗：{exc}")
+            await self._new_conversation(chat_id)
         elif cmd == "/restart":
             await self._restart_agent(chat_id)
         elif cmd == "/topics":
@@ -1293,23 +1342,27 @@ class Gateway:
             if not self.compactor.has_turns:
                 await self.tg.send_message(chat_id, "目前對話還沒有紀錄可以壓縮。")
                 return
-            notice_id = await self.tg.send_message(chat_id, "🗜️ 正在壓縮前情提要並開啟新對話...")
+            notice_id = None
             try:
-                summary = await self.compactor.compact_summary()
-                leaving = self._topic_entry()
-                sid = await self.acp.new_session(self.acp.cwd, keep_overrides=True)
-                self._keep_topic(leaving)  # only once the new session exists
-                self.compactor.reset()
-                self.compactor.seed_summary(summary)
-                self._pending_handoff = summary
-                self._needs_restart_handoff = False
-                self._save_state()
+                async with self._session_lock:
+                    notice_id = await self.tg.send_message(chat_id, "🗜️ 正在壓縮前情提要並開啟新對話...")
+                    summary = await self.compactor.compact_summary()
+                    leaving = self._topic_entry()
+                    sid = await self.acp.new_session(self.acp.cwd, keep_overrides=True)
+                    self._keep_topic(leaving)  # only once the new session exists
+                    self.compactor.reset()
+                    self.compactor.seed_summary(summary)
+                    self._pending_handoff = summary
+                    self._needs_restart_handoff = False
+                    self._save_state()
                 await self.tg.edit_message(
                     chat_id,
                     notice_id,
                     f"🗜️ 已壓縮前情提要並切換至新對話\nSession: {sid}\n\n📋 交接摘要：\n{summary[:2500]}",
                 )
             except Exception as exc:
+                if notice_id is None:
+                    raise
                 await self.tg.edit_message(chat_id, notice_id, f"❌ 壓縮交接失敗：{exc}")
         elif cmd == "/cwd":
             if not arg:
@@ -1324,23 +1377,7 @@ class Gateway:
                     chat_id, "❌ 這個資料夾不在允許範圍內。要開放請在 .env 的 ALLOWED_CWDS 加上它（或它的上層資料夾）後重啟。"
                 )
                 return
-            if self._turn_lock.locked():
-                await self.acp.cancel()
-            dropped = self._clear_queue()
-            try:
-                leaving = self._topic_entry()
-                sid = await self.acp.new_session(target)
-                self._keep_topic(leaving)  # only once the new session exists
-                self.compactor.reset()
-                self._user_history = []
-                self._pending_handoff = ""
-                self._needs_restart_handoff = False
-                self._trusted_sigs.clear()
-                self._save_state()
-                extra = f"（已清掉 {dropped} 個排隊任務）\n" if dropped else ""
-                await self.tg.send_message(chat_id, f"✅ 已切換目錄並開新對話\n{extra}CWD: {target}\nSession: {sid}")
-            except Exception as exc:
-                await self.tg.send_message(chat_id, f"❌ 切換目錄失敗：{exc}")
+            await self._new_conversation(chat_id, target)
         elif cmd == "/cancel":
             dropped = await self._cancel_active_turn()
             extra = f"，並清掉 {dropped} 個排隊中的任務" if dropped else ""
@@ -1430,8 +1467,136 @@ class Gateway:
         else:
             await self.tg.send_message(chat_id, f"未知指令：{cmd}（輸入 /help 查看說明）")
 
+    async def _prepare_session(self, chat_id: int, text: str, seq: int, has_files: bool) -> None:
+        """Resolve idle/restart handoff before sending. Keep summaries until ACP has replied."""
+        if self._needs_restart_handoff and not self._pending_handoff and self.compactor.has_turns:
+            notice_msg_id = await self.tg.send_message(
+                chat_id,
+                "🔄 偵測到 Gateway 重啟，正在判斷如何接續上次對話...",
+            )
+            if seq != self._turn_seq:
+                return
+            # 重啟前的那個 agy session 還在，記進保留話題，之後可用 /topics 完整載回
+            self._keep_topic(self._topic_entry())
+            try:
+                action, summary = await self.compactor.decide_idle_action(text)
+                if seq != self._turn_seq:
+                    return
+                logger.info("Restart resume decision: %s", action)
+                if action == "fresh":
+                    self.compactor.reset()
+                    self._user_history = []
+                    self._pending_handoff = ""
+                    self._trusted_sigs.clear()
+                    notice = "🆕 重啟後判斷是全新話題，已開啟全新對話。"
+                else:
+                    if not summary:
+                        summary = await self.compactor.compact_summary()
+                        if seq != self._turn_seq:
+                            return
+                    self.compactor.reset()
+                    self.compactor.seed_summary(summary)
+                    self._pending_handoff = summary
+                    notice = "🔄 重啟後已載入前情提要並接續上次對話。"
+                self._needs_restart_handoff = False
+                self._save_state()
+                try:
+                    await self.tg.edit_message(chat_id, notice_msg_id, notice)
+                except Exception:
+                    pass
+            except Exception as exc:
+                logger.warning("Restart handoff failed, starting clean: %s", exc)
+                self.compactor.reset()
+                self._user_history = []
+                self._trusted_sigs.clear()
+                self._needs_restart_handoff = False
+                self._save_state()
+        # /compact 之後尚未送出的摘要優先：新對話此時是空的，沒有「沿用或壓縮」可選，
+        # 走閒置判斷反而可能把這份摘要漏掉。
+        elif self.compactor.should_compact() and not self._pending_handoff:
+            idle_min = int((self.compactor.idle_seconds() or 0) // 60)
+            notice_msg_id = await self.tg.send_message(
+                chat_id,
+                f"⏱️ 對話已閒置 {idle_min} 分鐘，正在判斷要沿用、壓縮還是開新對話...",
+            )
+            try:
+                if seq != self._turn_seq:
+                    return
+                kept = list(self._topic_list())
+                action, summary = await self.compactor.decide_idle_action(text, [t.get("title") or "" for t in kept])
+                if seq != self._turn_seq:
+                    return
+                logger.info("Idle resume decision after %s min: %s", idle_min, action)
+                if action == "resume":
+                    # 新訊息在講某個保留的舊話題：回到那個 agy session（完整上下文）
+                    entry = kept[int(summary)]
+                    if has_files and not os.path.samefile(self.acp.cwd, entry["cwd"]):
+                        # A model's topic choice must never move an uploaded file between projects.
+                        self.compactor.touch()
+                        notice = "📎 附件已存在目前工作目錄，這次沿用原對話。要切換專案請先用 /topics，再上傳檔案。"
+                    else:
+                        await self._resume_topic(entry)
+                        notice = f"↩️ 對話已閒置 {idle_min} 分鐘，判斷你在講先前的話題「{entry.get('title')}」，已回到那個對話。"
+                elif action == "continue":
+                    # 追問細節：沿用原對話（保留完整上下文，不壓縮）
+                    self.compactor.touch()
+                    notice = f"♻️ 對話已閒置 {idle_min} 分鐘，判斷你在追問先前內容的細節，沿用原對話（不壓縮）。"
+                elif action == "fresh":
+                    # 全新話題：開新對話、不帶摘要，模型回到預設
+                    leaving = self._topic_entry()
+                    await self.acp.new_session(self.acp.cwd)
+                    self._keep_topic(leaving)  # only once the new session exists
+                    self.compactor.reset()
+                    self._user_history = []
+                    self._pending_handoff = ""
+                    self._trusted_sigs.clear()  # 換了任務：上一個話題的信任不帶過來（壓縮交接則保留）
+                    notice = (
+                        f"🆕 對話已閒置 {idle_min} 分鐘，判斷是新話題，已開全新對話"
+                        f"（模型：{self.acp.current_model or '預設'}）。"
+                    )
+                else:
+                    leaving = self._topic_entry()
+                    await self.acp.new_session(self.acp.cwd, keep_overrides=True)
+                    self._keep_topic(leaving)  # only once the new session exists
+                    self.compactor.reset()
+                    self.compactor.seed_summary(summary)
+                    self._user_history = list(self._user_history[-2:])
+                    self._pending_handoff = summary
+                    notice = f"🗜️ 對話已閒置 {idle_min} 分鐘，已壓縮前情提要並切換至新對話。"
+                self._save_state()
+                try:
+                    await self.tg.edit_message(chat_id, notice_msg_id, notice)
+                except Exception:
+                    pass
+            except Exception as exc:
+                logger.warning("Idle compaction handoff failed, continuing current session: %s", exc)
+                try:
+                    await self.tg.edit_message(
+                        chat_id,
+                        notice_msg_id,
+                        "⚠️ 交接失敗，將沿用原本對話繼續。",
+                    )
+                except Exception:
+                    pass
+
+    async def _finish_cancelled(self, chat_id: int, text: str = "", sid: Optional[str] = None) -> None:
+        """Close a stopped turn, keeping whatever agy had already written. `sid` is the session the
+        prompt went to; the turn is recorded only while that is still the current conversation."""
+        partial = "".join(self._stream_buf).strip()
+        final_text = f"{partial}\n\n🛑 這一輪已取消。" if partial else "🛑 這一輪已取消。"
+        # Before the first await: /new or /cwd resets the compactor once its own session is ready.
+        if sid and getattr(self.acp, "session_id", None) == sid:
+            self.compactor.record_turn(text, final_text, owner=sid, agent_reply=partial)
+            self._push_user_history(text)
+            self._save_state()
+        if self._stream_msg_id:
+            try:
+                await self._send_final_text(chat_id, self._stream_msg_id, final_text)
+            except Exception as exc:
+                logger.debug("Could not close cancelled preview: %s", exc)
+
     async def _handle_user_prompt(
-        self, chat_id: int, text: str, images: Optional[list[dict[str, str]]] = None
+        self, chat_id: int, text: str, images: Optional[list[dict[str, str]]] = None, *, has_files: bool = False
     ) -> None:
         if self._turn_lock.locked():
             await self.tg.send_message(chat_id, "⏳ 上一個任務還在執行中，請稍候或輸入 /cancel 中斷。")
@@ -1452,111 +1617,36 @@ class Gateway:
             self._tool_status = ""
             self._last_edit_ts = 0.0
 
-            prompt_to_send = text
-            if self._needs_restart_handoff and not self._pending_handoff and self.compactor.has_turns:
-                self._needs_restart_handoff = False
-                notice_msg_id = await self.tg.send_message(
-                    chat_id,
-                    "🔄 偵測到 Gateway 重啟，正在判斷如何接續上次對話...",
-                )
-                # 重啟前的那個 agy session 還在，記進保留話題，之後可用 /topics 完整載回
-                self._keep_topic(self._topic_entry())
-                try:
-                    action, summary = await self.compactor.decide_idle_action(text)
-                    logger.info("Restart resume decision: %s", action)
-                    if action == "fresh":
-                        self.compactor.reset()
-                        self._user_history = []
-                        self._pending_handoff = ""
-                        notice = "🆕 重啟後判斷是全新話題，已開啟全新對話。"
-                    else:
-                        if not summary:
-                            summary = await self.compactor.compact_summary()
-                        self.compactor.reset()
-                        self.compactor.seed_summary(summary)
-                        self._pending_handoff = ""
-                        prompt_to_send = self.compactor.build_handoff_prompt(summary, text)
-                        notice = "🔄 重啟後已載入前情提要並接續上次對話。"
-                    try:
-                        await self.tg.edit_message(chat_id, notice_msg_id, notice)
-                    except Exception:
-                        pass
-                except Exception as exc:
-                    logger.warning("Restart handoff failed, starting clean: %s", exc)
-                    self.compactor.reset()
-                    self._user_history = []
-            # /compact 之後尚未送出的摘要優先：新對話此時是空的，沒有「沿用或壓縮」可選，
-            # 走閒置判斷反而可能把這份摘要漏掉。
-            elif self.compactor.should_compact() and not self._pending_handoff:
-                idle_min = int((self.compactor.idle_seconds() or 0) // 60)
-                notice_msg_id = await self.tg.send_message(
-                    chat_id,
-                    f"⏱️ 對話已閒置 {idle_min} 分鐘，正在判斷要沿用、壓縮還是開新對話...",
-                )
-                try:
-                    kept = list(self._topic_list())
-                    action, summary = await self.compactor.decide_idle_action(text, [t.get("title") or "" for t in kept])
-                    logger.info("Idle resume decision after %s min: %s", idle_min, action)
-                    if action == "resume":
-                        # 新訊息在講某個保留的舊話題：回到那個 agy session（完整上下文）
-                        entry = kept[int(summary)]
-                        await self._resume_topic(entry)
-                        notice = f"↩️ 對話已閒置 {idle_min} 分鐘，判斷你在講先前的話題「{entry.get('title')}」，已回到那個對話。"
-                    elif action == "continue":
-                        # 追問細節：沿用原對話（保留完整上下文，不壓縮）
-                        self.compactor.touch()
-                        notice = f"♻️ 對話已閒置 {idle_min} 分鐘，判斷你在追問先前內容的細節，沿用原對話（不壓縮）。"
-                    elif action == "fresh":
-                        # 全新話題：開新對話、不帶摘要，模型回到預設
-                        leaving = self._topic_entry()
-                        await self.acp.new_session(self.acp.cwd)
-                        self._keep_topic(leaving)  # only once the new session exists
-                        self.compactor.reset()
-                        self._user_history = []
-                        self._pending_handoff = ""
-                        self._trusted_sigs.clear()  # 換了任務：上一個話題的信任不帶過來（壓縮交接則保留）
-                        notice = (
-                            f"🆕 對話已閒置 {idle_min} 分鐘，判斷是新話題，已開全新對話"
-                            f"（模型：{self.acp.current_model or '預設'}）。"
-                        )
-                    else:
-                        leaving = self._topic_entry()
-                        await self.acp.new_session(self.acp.cwd, keep_overrides=True)
-                        self._keep_topic(leaving)  # only once the new session exists
-                        self.compactor.reset()
-                        self.compactor.seed_summary(summary)
-                        self._user_history = list(self._user_history[-2:])
-                        self._pending_handoff = ""
-                        prompt_to_send = self.compactor.build_handoff_prompt(summary, text)
-                        notice = f"🗜️ 對話已閒置 {idle_min} 分鐘，已壓縮前情提要並切換至新對話。"
-                    try:
-                        await self.tg.edit_message(chat_id, notice_msg_id, notice)
-                    except Exception:
-                        pass
-                except Exception as exc:
-                    logger.warning("Idle compaction handoff failed, continuing current session: %s", exc)
-                    try:
-                        await self.tg.edit_message(
-                            chat_id,
-                            notice_msg_id,
-                            "⚠️ 交接失敗，將沿用原本對話繼續。",
-                        )
-                    except Exception:
-                        pass
-            elif self._pending_handoff:
-                summary = self._pending_handoff
-                self._pending_handoff = ""
-                prompt_to_send = self.compactor.build_handoff_prompt(summary, text)
-
-            outbox_before = self._snapshot_outbox()
-            self._stream_msg_id = await self.tg.send_message(
-                chat_id, "⏳ 思考中...", reply_markup=STOP_TURN_MARKUP
-            )
-
+            seq = self._turn_seq
             try:
+                async with self._session_lock:
+                    if seq != self._turn_seq:
+                        return
+                    await self._prepare_session(chat_id, text, seq, has_files)
+                    if seq == self._turn_seq and (
+                        not getattr(self.acp, "is_running", True) or not getattr(self.acp, "session_id", True)
+                    ):
+                        await self.acp.start()
+                if seq != self._turn_seq:
+                    return
+                prompt_to_send = (self.compactor.build_handoff_prompt(self._pending_handoff, text)
+                                  if self._pending_handoff else text)
+                outbox_before = self._snapshot_outbox()
+                self._stream_msg_id = await self.tg.send_message(
+                    chat_id, "⏳ 思考中...", reply_markup=STOP_TURN_MARKUP
+                )
+                if seq != self._turn_seq:
+                    await self._finish_cancelled(chat_id)
+                    return
                 sid_before = getattr(self.acp, "session_id", None)
                 res = await self.acp.prompt(prompt_to_send, images)
                 stop_reason = (res or {}).get("stopReason", "end_turn")
+                if seq != self._turn_seq or stop_reason == "cancelled" or getattr(self.acp, "session_id", None) != sid_before:
+                    await self._finish_cancelled(chat_id, text, sid_before)
+                    return
+                if self._pending_handoff:
+                    self._pending_handoff = ""
+                    self._save_state()
                 note, self._auto_deny_note = self._auto_deny_note, ""
                 notice, reply_from = "", 0
                 # 自動審核擋下後 agy 會直接結束這一輪；把理由交給它，讓它自己決定換做法還是回頭問你。
@@ -1586,6 +1676,9 @@ class Gateway:
                         notice = "🛡️ 自動審核擋下了一個動作，但把理由交給 agy 時失敗了。要繼續的話，直接告訴它接下來怎麼做。"
                     elif len(self._stream_buf) == mark:
                         notice = "🛡️ 自動審核擋下了一個動作，agy 之後沒有再回應。要繼續的話，直接告訴它接下來怎麼做。"
+                if seq != self._turn_seq or stop_reason == "cancelled" or getattr(self.acp, "session_id", None) != sid_before:
+                    await self._finish_cancelled(chat_id, text, sid_before)
+                    return
                 # agy 被你拒絕（或逾時）後會直接結束這一輪、不再說話也不重試（實測 agy 1.5.30）。
                 # 拒絕之後它沒有再輸出任何文字，就替它說清楚，免得只剩動手前的那句話、看起來像做完了。
                 if self._turn_denied and len(self._stream_buf) == self._denied_mark:
@@ -1600,6 +1693,8 @@ class Gateway:
                 elif not final_text:
                     final_text = f"（已完成，stopReason={stop_reason}）"
                 await self._send_final_text(chat_id, self._stream_msg_id, final_text)
+                if seq != self._turn_seq or getattr(self.acp, "session_id", None) != sid_before:
+                    return  # /new or /cwd may have finished during the Telegram edit
                 self.compactor.record_turn(
                     text,
                     final_text,
@@ -1611,6 +1706,9 @@ class Gateway:
                 self._save_state()
                 await self._deliver_new_outbox_files(chat_id, outbox_before)
             except Exception as exc:
+                if seq != self._turn_seq:
+                    await self._finish_cancelled(chat_id)
+                    return
                 logger.exception("Prompt failed")
                 err_msg = f"❌ 執行錯誤：{exc}"
                 if self._stream_msg_id:
@@ -1623,12 +1721,16 @@ class Gateway:
                 else:
                     await self.tg.send_message(chat_id, err_msg)
             finally:
+                self._turn_seq += 1
+                self._expire_permissions()
                 self._active_chat_id = None
                 self._active_user_prompt = ""
                 self._stream_msg_id = None
                 self._tool_status = ""
 
     async def _on_acp_update(self, params: dict[str, Any]) -> None:
+        if self._turn_cancelled or not self._active_chat_id:
+            return
         update = params.get("update") or params
         if not isinstance(update, dict):
             return
@@ -1680,14 +1782,25 @@ class Gateway:
             logger.debug("Stream edit skipped: %s", exc)
 
     async def _send_final_text(self, chat_id: int, first_msg_id: int, full_text: str) -> None:
+        seq = self._turn_seq
         chunks = split_markdown(full_text, TG_MAX_LEN)
         await self.tg.edit_markdown(chat_id, first_msg_id, chunks[0], reply_markup={"inline_keyboard": []})
         for extra in chunks[1:]:
+            if seq != self._turn_seq:
+                break
             await self.tg.send_markdown(chat_id, extra)
 
     async def _on_acp_permission(self, params: dict[str, Any]) -> dict[str, Any]:
         chat_id = self._active_chat_id
         turn_seq = self._turn_seq
+        if self._turn_cancelled or not chat_id:
+            return {"outcome": "cancelled"}
+        result = await self._review_permission(params, chat_id, turn_seq)
+        if turn_seq != self._turn_seq or self._turn_cancelled:
+            return {"outcome": "cancelled"}
+        return result
+
+    async def _review_permission(self, params: dict[str, Any], chat_id: int, turn_seq: int) -> dict[str, Any]:
         options = params.get("options") or []
         if not options:
             return {"outcome": "cancelled"}
@@ -1775,13 +1888,13 @@ class Gateway:
                 await self._flush_stream(force=False)
                 return {"outcome": "selected", "optionId": opt_id}
 
-        # 自動擋下（預設關閉）：不問你，直接拒絕並把理由交給 agy。只在有模型寫出理由時才用，
+        # 自動擋下（預設關閉）：硬規則使用本機理由，其他詢問需要複審模型寫出理由。
         # 評分模型判定高風險、熔斷、審核不可用時一律照舊問你。每則訊息最多一次。
         would_auto_deny = (
             self._auto_deny
             and self._auto_deny_ok
             and bool(chat_id)
-            and verdict.explained
+            and (verdict.explained or verdict.stage == "hard_rule_block")
             and verdict.stage in _AUTO_DENY_STAGES
             and self.approver.review_active
         )
@@ -1813,10 +1926,6 @@ class Gateway:
                 logger.warning("Auto-deny notice not delivered: %s", exc)
             return {"outcome": "selected", "optionId": opt_id} if opt_id else {"outcome": "cancelled"}
 
-        if not chat_id:
-            append_audit_record(self._audit_path, {**audit_base, "outcome": "no_chat_cancelled"})
-            return {"outcome": "cancelled"}
-
         token = uuid.uuid4().hex[:8]
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending_perms[token] = fut
@@ -1843,23 +1952,27 @@ class Gateway:
         facts = build_facts(ctx, self.approver.trusted_read_domains, self.approver.agent_home)
         html_card, plain_card = build_card(verdict, facts, title)
 
+        card_sent = False
         try:
-            await self.tg.send_message(
-                chat_id,
-                html_card,
-                reply_markup={"inline_keyboard": buttons},
-                parse_mode="HTML",
-            )
-        except RuntimeError as exc:
-            logger.warning("Approval HTML rejected, falling back to plain: %s", exc)
-            await self.tg.send_message(
-                chat_id,
-                plain_card,
-                reply_markup={"inline_keyboard": buttons},
-            )
+            try:
+                await self.tg.send_message(
+                    chat_id,
+                    html_card,
+                    reply_markup={"inline_keyboard": buttons},
+                    parse_mode="HTML",
+                )
+            except RuntimeError as exc:
+                logger.warning("Approval HTML rejected, falling back to plain: %s", exc)
+                await self.tg.send_message(
+                    chat_id,
+                    plain_card,
+                    reply_markup={"inline_keyboard": buttons},
+                )
 
-        try:
+            card_sent = True
             res = await asyncio.wait_for(fut, timeout=180.0)
+            if turn_seq != self._turn_seq:
+                return {"outcome": "cancelled"}
             sel_id = str(res.get("optionId") or "")
             sel_kind = opt_kinds.get(sel_id, "")
             outcome = str(res.get("outcome") or "unknown")
@@ -1888,6 +2001,10 @@ class Gateway:
             )
             return res
         except asyncio.TimeoutError:
+            if not card_sent:
+                raise
+            if turn_seq != self._turn_seq:
+                return {"outcome": "cancelled"}
             self._turn_risk_hits += 1
             self._turn_denied = "timeout"
             self._denied_mark = len(self._stream_buf)
@@ -1898,7 +2015,8 @@ class Gateway:
             self._pending_perms.pop(token, None)
             self._pending_perm_meta.pop(token, None)
             self._pending_perm_sig.pop(token, None)
-            await self._move_stream_below()
+            if card_sent and turn_seq == self._turn_seq:
+                await self._move_stream_below()
 
     async def _move_stream_below(self) -> None:
         """Continue the reply under the approval card that was just posted.
@@ -1914,7 +2032,7 @@ class Gateway:
         except Exception as exc:
             logger.debug("Could not move the reply below the approval card: %s", exc)
             return
-        if self._stream_msg_id != old_id or self._active_chat_id != chat_id:
+        if self._turn_cancelled or self._stream_msg_id != old_id or self._active_chat_id != chat_id:
             return  # the turn ended (or moved again) while we were sending
         self._stream_msg_id = new_id
         try:
